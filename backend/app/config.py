@@ -40,8 +40,26 @@ class Settings(BaseSettings):
     # below this the cosine match is too weak to be worth surfacing.
     semantic_min_similarity: float = 0.30
 
+    # Customs
+    # The importing country whose tariff applies when a document does not say.
+    default_jurisdiction: str = "CA"
+    default_province: str = "ON"
+    # Cost of capital used to value duty *deferral* (bonded warehouse / FTZ).
+    # Deferral does not reduce duty, so the honest benefit is the carrying cost
+    # of the deferred money — see rules/duty.deferral_benefit.
+    cost_of_capital: float = 0.08
+    default_deferral_days: int = 90
+
+    # Rule-update layer
+    # Fetching a rule source from the internet is the one outbound network call
+    # this app can make, so it is off unless an operator deliberately turns it
+    # on. Local-first is the default, not a mode.
+    allow_remote_rule_fetch: bool = False
+    remote_rule_fetch_allowlist: str = "cbsa-asfc.gc.ca,canada.ca,hts.usitc.gov,ustr.gov"
+    rule_ingest_max_chars: int = 60000
+
     # App
-    default_currency: str = "USD"
+    default_currency: str = "CAD"
     storage_dir: str = "backend/storage"
 
     @property
@@ -51,6 +69,14 @@ class Settings(BaseSettings):
             p = REPO_ROOT / p
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    @property
+    def fetch_allowlist(self) -> tuple[str, ...]:
+        return tuple(
+            h.strip().lower()
+            for h in self.remote_rule_fetch_allowlist.split(",")
+            if h.strip()
+        )
 
 
 settings = Settings()
