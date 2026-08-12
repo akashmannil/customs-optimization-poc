@@ -88,8 +88,17 @@ async def _valid_jurisdiction(conn: psycopg.AsyncConnection, iso: str | None) ->
 
 
 async def _create_product(
-    conn: psycopg.AsyncConnection, fields: dict, document_id: int | None, embedder
+    conn: psycopg.AsyncConnection, fields: dict, document_id: int | None, embedder,
+    notes: list[str] | None = None,
 ) -> dict:
+    """Create a product from extracted fields.
+
+    `notes` collects anything the ingestion silently decided on the operator's
+    behalf — a stated tariff item that does not exist in the destination
+    schedule, an origin we could not resolve. Those decisions are correct, but
+    making them invisible is how a wrong classification survives to a filing.
+    """
+    notes = notes if notes is not None else []
     desc = fields.get("description") or "(no description)"
     materials = fields.get("materials")
     value = fields.get("declared_value") or 0
@@ -98,22 +107,47 @@ async def _create_product(
     sku = fields.get("sku")
     department_id = fields.get("department_id")
 
-    origin = fields.get("origin_iso")
-    origin = origin if await _valid_iso(conn, origin) else None
-    dest = fields.get("dest_iso") or settings.default_jurisdiction
+    stated_origin = fields.get("origin_iso")
+    origin = stated_origin if await _valid_iso(conn, stated_origin) else None
+    if stated_origin and not origin:
+        notes.append(f"Origin '{stated_origin}' is not a country we hold; left unset.")
+
+    stated_dest = fields.get("dest_iso")
+    dest = stated_dest or settings.default_jurisdiction
     if not await _valid_jurisdiction(conn, dest):
+        if stated_dest:
+            notes.append(
+                f"Destination '{stated_dest}' has no tariff schedule loaded; costed "
+                f"against {settings.default_jurisdiction} instead."
+            )
         dest = settings.default_jurisdiction
+    if not stated_dest:
+        notes.append(
+            f"The document does not state an importing country. Costed against "
+            f"{dest}, the configured default — that choice decides every rate below."
+        )
     province = fields.get("province_code") or (
         settings.default_province if dest == "CA" else None
     )
 
     embedding = await embedder.embed_one(f"{desc} {materials or ''}")
 
-    current_hs = fields.get("hs_code_guess") or fields.get("current_hs_code")
+    stated_hs = fields.get("hs_code_guess") or fields.get("current_hs_code")
+    current_hs = stated_hs
     if current_hs and not await retrieve.code_info(conn, dest, current_hs):
+        notes.append(
+            f"The document states tariff item '{current_hs}', which does not exist in "
+            f"the {dest} schedule (it may be another country's, or an 8-digit form). "
+            f"Classified by description instead — confirm before relying on it."
+        )
         current_hs = None
     if not current_hs:  # infer a current classification from semantics
         current_hs = await retrieve.classify(conn, dest, embedding)
+        if current_hs and not stated_hs:
+            notes.append(
+                f"No classification on the document. Proposed {current_hs} from the "
+                f"description alone — this is a starting point, not a determination."
+            )
 
     treatment = fields.get("treatment_code") or await retrieve.default_treatment(conn, dest)
 
@@ -148,9 +182,15 @@ async def ingest_document(filename: str, content_type: str | None, data: bytes) 
             doc_id = (await cur.fetchone())["id"]
         steering = await guidance.for_prompt("extraction", settings.default_jurisdiction)
         fields = await extract_fields(text, llm, steering)
-        product = await _create_product(conn, fields, doc_id, embedder)
+        notes: list[str] = []
+        product = await _create_product(conn, fields, doc_id, embedder, notes)
         await conn.execute("UPDATE documents SET status='extracted' WHERE id=%s", (doc_id,))
-    return {"document_id": doc_id, "product": product, "extracted_fields": fields}
+    return {
+        "document_id": doc_id,
+        "product": product,
+        "extracted_fields": fields,
+        "notes": notes,
+    }
 
 
 async def create_manual_product(payload: ManualProductIn) -> dict:

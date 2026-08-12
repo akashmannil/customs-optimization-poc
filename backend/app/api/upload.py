@@ -31,5 +31,8 @@ async def upload(file: UploadFile = File(...), optimize: bool = True):
         "document_id": result["document_id"],
         "product": product,
         "extracted_fields": result["extracted_fields"],
+        # Decisions ingestion made on the operator's behalf — a rejected tariff
+        # item, an assumed destination. Correct decisions, but not silent ones.
+        "notes": result.get("notes") or [],
         "recommendations": recommendations,
     }
