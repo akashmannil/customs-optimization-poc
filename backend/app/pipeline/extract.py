@@ -45,7 +45,7 @@ _RE_SKU = re.compile(
 # 1234.56.78.90; the 8- and 6-digit forms still appear on commercial documents.
 _RE_HS = re.compile(r"\b(\d{4}\.\d{2}(?:\.\d{2}(?:\.\d{2})?)?)\b")
 _RE_PROVINCE = re.compile(
-    r"(?:province|deliver(?:y|ed)\s+to|release[d]?\s+(?:in|at)|ship\s+to)\s*[:\-]?\s*"
+    r"(?:province|deliver(?:y|ed)?\s+to|release[d]?\s+(?:in|at)|ship\s+to)\s*[:\-]?\s*"
     r"([A-Za-z\.\s]{2,30})",
     re.IGNORECASE,
 )
