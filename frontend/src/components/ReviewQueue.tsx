@@ -13,10 +13,11 @@ const FILTERS = [
 
 export function ReviewQueue() {
   const [status, setStatus] = useState("needs_review");
-  const [recs, setRecs] = useState<Recommendation[]>([]);
+  const [recs, setRecs] = useState<Recommendation[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
 
   const load = useCallback(() => {
+    setRecs(null);
     api
       .recommendations(status || undefined)
       .then(setRecs)
@@ -25,15 +26,24 @@ export function ReviewQueue() {
 
   useEffect(load, [load]);
 
-  async function decide(id: number, decision: string) {
-    await api.decide(id, decision);
+  const decide = async (id: number, decision: string, notes?: string) => {
+    await api.decide(id, decision, notes);
     load();
-  }
+  };
 
   return (
     <div className="panel">
       <div className="row">
-        <h2 style={{ margin: 0 }}>Review queue</h2>
+        <div>
+          <h2>Review queue</h2>
+          <p className="hint" style={{ margin: "4px 0 0" }}>
+            Two things land here: recommendations whose structural confidence is below the
+            threshold, and programme levers — duties relief, drawback, remission, bonded
+            deferral — whose arithmetic is exact but whose eligibility is discretionary, so they
+            never auto-approve however well-evidenced they are. Decisions are recorded and never
+            deleted; superseded rows stay as history.
+          </p>
+        </div>
         <div className="spacer" />
         <select value={status} onChange={(e) => setStatus(e.target.value)}>
           {FILTERS.map((f) => (
@@ -43,12 +53,14 @@ export function ReviewQueue() {
           ))}
         </select>
       </div>
-      <p className="hint">
-        Recommendations below the confidence threshold land here for a broker to confirm — the
-        trust boundary. Approvals/rejections are logged for future fine-tuning.
-      </p>
+
       {err && <div className="error">{err}</div>}
-      <Recommendations recs={recs} onDecide={status === "needs_review" ? decide : undefined} />
+      {!recs && <div className="skeleton" style={{ height: 200, marginTop: 16 }} />}
+      {recs && (
+        <div style={{ marginTop: 14 }}>
+          <Recommendations recs={recs} onDecide={status === "needs_review" ? decide : undefined} />
+        </div>
+      )}
     </div>
   );
 }
