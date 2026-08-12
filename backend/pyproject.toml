@@ -1,0 +1,16 @@
+[project]
+name = "customs-optimization-poc"
+version = "0.1.0"
+description = "Local-first customs duty optimization engine (POC)"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

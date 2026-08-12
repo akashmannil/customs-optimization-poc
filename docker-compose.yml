@@ -1,0 +1,29 @@
+# Postgres 16 + pgvector + Apache AGE, all in one image.
+# This is the part of the plan that is painful to install natively on Windows;
+# Docker makes it reproducible. The backend (FastAPI) and frontend (React) run
+# natively for fast iteration — see README.
+services:
+  db:
+    build: ./db
+    image: customs-poc-db:pg16
+    container_name: customs-poc-db
+    environment:
+      POSTGRES_USER: customs
+      POSTGRES_PASSWORD: customs
+      POSTGRES_DB: customs
+    ports:
+      # Host 15432 -> container 5432. High port chosen to dodge both local
+      # Postgres installs and Windows/Hyper-V excluded port ranges (which often
+      # cover 5400-6500 after a reboot and silently break binds).
+      - "15432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U customs -d customs"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  pgdata:
