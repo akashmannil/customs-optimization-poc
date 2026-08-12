@@ -1,0 +1,64 @@
+CUSTOMS NOTICE CN-2026-ILLUSTRATIVE
+Canada Border Services Agency
+Amendments to the Customs Tariff and to orders imposing surtaxes
+
+ILLUSTRATIVE SAMPLE. This document is fabricated for demonstration of the rule
+ingestion pipeline. It is not a real CBSA notice and the figures in it are not
+real rates. Feed it to the Rules console to see how a customs instrument becomes
+a set of reviewable, dated rule proposals.
+
+--------------------------------------------------------------------------------
+1. Tariff schedule amendments
+--------------------------------------------------------------------------------
+
+1.1 Effective 2027-01-01, the Most-Favoured-Nation rate of customs duty for
+tariff item 3926.90.99.90 is reduced to 4.5%.
+
+1.2 Effective 2027-01-01, the Most-Favoured-Nation rate for tariff item
+6404.11.99.00 is reduced to 16.0%.
+
+1.3 Effective 2027-01-01, the General Preferential Tariff rate for tariff item
+6109.10.00.00 is reduced to 15.0%.
+
+--------------------------------------------------------------------------------
+2. Surtax orders
+--------------------------------------------------------------------------------
+
+2.1 Pursuant to SOR/2026-ILLUS-01, a surtax of 12.5% is imposed on goods of
+China of heading 8504.40, effective 2026-11-01. The surtax applies in addition
+to the rate of customs duty otherwise applicable and is not removed by a claim
+for a preferential tariff treatment. A remission framework is available for
+goods contracted before the coming-into-force date.
+
+2.2 Pursuant to SOR/2026-ILLUS-02, a surtax of 20% is imposed on goods of
+Vietnam of chapter 94, effective 2027-02-01.
+
+--------------------------------------------------------------------------------
+3. Special Import Measures Act
+--------------------------------------------------------------------------------
+
+3.1 Following the finding of the Canadian International Trade Tribunal in
+CITT NQ-2026-ILL, anti-dumping duty of 32% is applied to goods of China of
+heading 7601.10, effective 2026-09-15.
+
+--------------------------------------------------------------------------------
+4. Tariff treatment eligibility
+--------------------------------------------------------------------------------
+
+4.1 Effective 2027-01-01, Vietnam is withdrawn from the list of beneficiaries of
+the General Preferential Tariff and no longer entitled to that treatment.
+
+--------------------------------------------------------------------------------
+5. Tax
+--------------------------------------------------------------------------------
+
+5.1 Effective 2027-04-01, the harmonized sales tax rate applicable to goods
+released in Nova Scotia is 13%.
+
+--------------------------------------------------------------------------------
+Note for reviewers
+--------------------------------------------------------------------------------
+Each proposal generated from this notice must quote the sentence it came from.
+Any proposal whose rate does not appear in its own quoted sentence is flagged
+automatically and scored down — the model cannot introduce a figure the
+instrument does not contain.

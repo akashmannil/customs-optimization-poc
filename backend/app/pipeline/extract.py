@@ -142,12 +142,16 @@ def validated_fields(fields: dict) -> dict:
     return {}
 
 
-async def extract_fields(text: str, llm: LLMProvider) -> dict:
+async def extract_fields(text: str, llm: LLMProvider, guidance: str = "") -> dict:
     """Regex baseline overlaid with the LLM's structured extraction; the merge is
-    schema-validated before anything touches the database."""
+    schema-validated before anything touches the database.
+
+    `guidance` is the customs team's runtime steering for the extraction task —
+    it changes how the document is read, never what happens to the result.
+    """
     fields = heuristic_fields(text)
     try:
-        llm_fields = await llm.extract(text)
+        llm_fields = await llm.extract(text, guidance)
     except Exception:  # never let a model error break ingestion
         llm_fields = {}
     for k, v in (llm_fields or {}).items():

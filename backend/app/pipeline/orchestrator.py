@@ -22,6 +22,7 @@ from ..db import connection
 from ..llm import get_embedder, get_llm
 from ..models import ManualProductIn
 from ..rules import AUTO_LEVERS, Candidate, RateSpec, duty, engine
+from ..rules_admin import guidance
 from . import retrieve
 from .extract import extract_fields
 from .parse import parse_upload
@@ -145,7 +146,8 @@ async def ingest_document(filename: str, content_type: str | None, data: bytes) 
                 (filename, content_type, text),
             )
             doc_id = (await cur.fetchone())["id"]
-        fields = await extract_fields(text, llm)
+        steering = await guidance.for_prompt("extraction", settings.default_jurisdiction)
+        fields = await extract_fields(text, llm, steering)
         product = await _create_product(conn, fields, doc_id, embedder)
         await conn.execute("UPDATE documents SET status='extracted' WHERE id=%s", (doc_id,))
     return {"document_id": doc_id, "product": product, "extracted_fields": fields}
@@ -553,6 +555,7 @@ async def optimize_product(product_id: int, as_of: date | None = None) -> list[d
             return []
         product, jur = scenario["product"], scenario["product"]["dest_iso"]
         costing_date = scenario["as_of"]
+        steering = await guidance.for_prompt("explain", jur)
 
         rows: list[dict] = []
         for c in scenario["candidates"]:
@@ -563,7 +566,9 @@ async def optimize_product(product_id: int, as_of: date | None = None) -> list[d
             if rec["saving"] <= 0:
                 continue
             try:
-                rec["rationale"] = await llm.explain(_explain_payload(product, c, jur))
+                rec["rationale"] = await llm.explain(
+                    _explain_payload(product, c, jur), steering
+                )
             except Exception:
                 rec["rationale"] = c.rationale_basis or ""
             rec["as_of"] = costing_date
