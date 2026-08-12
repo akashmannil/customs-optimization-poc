@@ -15,8 +15,21 @@ from ..models import ExtractedFields
 
 _COUNTRY_NAMES = {
     "united states": "US", "usa": "US", "u.s.": "US", "america": "US",
-    "china": "CN", "vietnam": "VN", "mexico": "MX", "canada": "CA",
-    "germany": "DE", "india": "IN", "cambodia": "KH",
+    "china": "CN", "p.r.c": "CN", "prc": "CN",
+    "vietnam": "VN", "viet nam": "VN", "mexico": "MX", "canada": "CA",
+    "germany": "DE", "italy": "IT", "india": "IN", "cambodia": "KH",
+    "bangladesh": "BD", "united kingdom": "GB", "u.k.": "GB", "britain": "GB",
+    "japan": "JP", "korea": "KR", "australia": "AU", "new zealand": "NZ",
+    "israel": "IL", "chile": "CL", "taiwan": "TW",
+}
+
+# Canadian provinces and territories — the release province decides which
+# GST/HST/PST rows apply to the line.
+_PROVINCES = {
+    "ontario": "ON", "quebec": "QC", "québec": "QC", "british columbia": "BC",
+    "alberta": "AB", "manitoba": "MB", "saskatchewan": "SK", "nova scotia": "NS",
+    "new brunswick": "NB", "newfoundland": "NL", "prince edward island": "PE",
+    "northwest territories": "NT", "nunavut": "NU", "yukon": "YT",
 }
 
 _RE_VALUE = re.compile(
@@ -28,7 +41,19 @@ _RE_SKU = re.compile(
     r"(?:sku|item\s*(?:no\.?|number|#)|model)\s*[:#]?\s*([A-Za-z0-9][A-Za-z0-9\-_/]{2,})",
     re.IGNORECASE,
 )
-_RE_HS = re.compile(r"\b(\d{4}\.\d{2}\.\d{2})\b")
+# Canadian tariff items and HTSUS lines are both 10 digits, usually written
+# 1234.56.78.90; the 8- and 6-digit forms still appear on commercial documents.
+_RE_HS = re.compile(r"\b(\d{4}\.\d{2}(?:\.\d{2}(?:\.\d{2})?)?)\b")
+_RE_PROVINCE = re.compile(
+    r"(?:province|deliver(?:y|ed)\s+to|release[d]?\s+(?:in|at)|ship\s+to)\s*[:\-]?\s*"
+    r"([A-Za-z\.\s]{2,30})",
+    re.IGNORECASE,
+)
+_RE_DEST = re.compile(
+    r"(?:country\s+of\s+(?:destination|import)|destination|import(?:ed)?\s+into)\s*[:\-]?\s*"
+    r"([A-Za-z\.\s]{2,30})",
+    re.IGNORECASE,
+)
 _RE_QTY = re.compile(r"(?:qty|quantity|units?|pairs?|pcs)\s*[:#]?\s*([\d,]+)", re.IGNORECASE)
 _RE_ORIGIN = re.compile(
     r"(?:country\s+of\s+origin|origin|made\s+in)\s*[:\-]?\s*([A-Za-z\.\s]{2,30})",
@@ -73,6 +98,20 @@ def heuristic_fields(text: str) -> dict:
         iso = _to_iso(m.group(1))
         if iso:
             out["origin_iso"] = iso
+    if m := _RE_DEST.search(text):
+        iso = _to_iso(m.group(1))
+        if iso:
+            out["dest_iso"] = iso
+    if m := _RE_PROVINCE.search(text):
+        raw = m.group(1).strip().lower()
+        for name, code in _PROVINCES.items():
+            if name in raw:
+                out["province_code"] = code
+                break
+        else:
+            token = raw.split()[0].upper().strip(".,")
+            if token in set(_PROVINCES.values()):
+                out["province_code"] = token
     if m := _RE_MATERIALS.search(text):
         out["materials"] = m.group(1).strip()
 

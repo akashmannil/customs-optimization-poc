@@ -36,6 +36,10 @@ async def get_pool() -> AsyncConnectionPool:
             max_size=10,
             kwargs={"row_factory": dict_row, "autocommit": False},
             configure=_configure,
+            # Verify a pooled connection before handing it out. Without this, a
+            # connection the server dropped while idle (a DB restart, or a setup
+            # script run between requests) surfaces as a one-off request failure.
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
         await _pool.open(wait=True)
