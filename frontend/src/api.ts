@@ -789,8 +789,13 @@ export const api = {
     const r = await fetch("/api/upload", { method: "POST", body: fd });
     if (!r.ok) throw new Error(await detail(r));
     return r.json() as Promise<{
+      document_id: number;
       product: Product;
       extracted_fields: Record<string, unknown>;
+      // Decisions ingestion made on the operator's behalf: a rejected tariff
+      // item, an assumed importing country, a classification inferred from the
+      // description. Each changes every rate that follows.
+      notes: string[];
       recommendations: Recommendation[];
     }>;
   },
