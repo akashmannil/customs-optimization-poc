@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Architecture · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">How it is built</div>
+<h1>Architecture</h1>
+<p class="lede">
+  Three processes, one database, and two boundaries that everything else is arranged around. If
+  you understand where those boundaries are and what they refuse to let through, the rest of the
+  codebase reads as ordinary application code.
+</p>
+
+<h2>The runtime</h2>
+
+<figure class="diagram">
+  <svg viewBox="0 0 760 330" role="img" aria-label="Runtime topology: browser, FastAPI backend, Postgres, optional Ollama">
+    <defs>
+      <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+
+    <rect x="14" y="16" width="180" height="96" rx="12" fill="var(--surface-sunken)" stroke="var(--line)" stroke-width="1.5"/>
+    <text x="104" y="42" text-anchor="middle" font-size="13" font-weight="600" fill="var(--ink)">Browser</text>
+    <text x="104" y="62" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">React SPA · Vite :5173</text>
+    <text x="104" y="79" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">no UI framework</text>
+    <text x="104" y="96" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">no chart library</text>
+
+    <line x1="198" y1="64" x2="252" y2="64" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#a2)"/>
+    <text x="225" y="56" text-anchor="middle" font-size="10" fill="var(--muted)">/api</text>
+
+    <rect x="256" y="16" width="228" height="180" rx="12" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="370" y="40" text-anchor="middle" font-size="13" font-weight="600" fill="var(--accent)">FastAPI :8000</text>
+    <rect x="272" y="52" width="196" height="26" rx="7" fill="var(--surface)" stroke="var(--line)"/>
+    <text x="370" y="69" text-anchor="middle" font-size="11" fill="var(--ink)">api/ — 49 endpoints</text>
+    <rect x="272" y="84" width="196" height="26" rx="7" fill="var(--surface)" stroke="var(--line)"/>
+    <text x="370" y="101" text-anchor="middle" font-size="11" fill="var(--ink)">pipeline/ — orchestration</text>
+    <rect x="272" y="116" width="196" height="26" rx="7" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.5"/>
+    <text x="370" y="133" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">rules/ — every $ figure</text>
+    <rect x="272" y="148" width="196" height="26" rx="7" fill="var(--violet-soft)" stroke="var(--violet)" stroke-width="1.5"/>
+    <text x="370" y="165" text-anchor="middle" font-size="11" font-weight="600" fill="var(--violet)">rules_admin/ — proposals</text>
+
+    <line x1="488" y1="90" x2="542" y2="90" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#a2)"/>
+
+    <rect x="546" y="16" width="200" height="140" rx="12" fill="var(--surface-sunken)" stroke="var(--line)" stroke-width="1.5"/>
+    <text x="646" y="40" text-anchor="middle" font-size="13" font-weight="600" fill="var(--ink)">Postgres 16 :15432</text>
+    <text x="646" y="62" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">25 relational tables</text>
+    <text x="646" y="80" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">pgvector — HNSW cosine</text>
+    <text x="646" y="98" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">Apache AGE — openCypher</text>
+    <text x="646" y="122" text-anchor="middle" font-size="10" fill="var(--muted)">in Docker; both extensions</text>
+    <text x="646" y="137" text-anchor="middle" font-size="10" fill="var(--muted)">compiled from source</text>
+
+    <line x1="370" y1="200" x2="370" y2="244" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="4 4" marker-end="url(#a2)"/>
+    <rect x="256" y="248" width="228" height="66" rx="12" fill="var(--surface)" stroke="var(--line)" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <text x="370" y="272" text-anchor="middle" font-size="12" font-weight="600" fill="var(--ink)">llm/ — pluggable provider</text>
+    <text x="370" y="291" text-anchor="middle" font-size="10.5" fill="var(--ink-secondary)">mock (default, offline) · ollama (local)</text>
+    <text x="370" y="306" text-anchor="middle" font-size="10.5" fill="var(--ink-secondary)">anthropic (benchmark only, not local)</text>
+  </svg>
+  <figcaption>
+    The database runs in Docker because pgvector and Apache AGE are awkward to install natively on
+    Windows. Everything else runs on the host for fast iteration. With the default
+    <code>mock</code> provider there is no fourth process at all — the whole system runs offline.
+  </figcaption>
+</figure>
+
+<h2>The two boundaries</h2>
+
+<p>
+  Almost every design decision in this codebase follows from one of two rules. Both are about
+  what a language model is <em>not</em> allowed to do.
+</p>
+
+<h3>Boundary 1 — the rules engine owns every figure</h3>
+
+<div class="callout good">
+  <span class="tag">rules/</span>
+  A model may propose a candidate and write prose about it. It may never produce a duty amount, a
+  saving, a margin, a tax, or a confidence score. Those are computed from structured data with
+  <code>Decimal</code> arithmetic, in one place.
+</div>
+
+<p>
+  The enforcement is structural rather than procedural. Look at the provider protocol and notice
+  the return types:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/llm/base.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+@runtime_checkable
+class LLMProvider(Protocol):
+    async def extract(self, text: str, guidance: str = "") -> dict:
+        """Extract structured product fields from raw document text."""
+
+    async def explain(self, payload: dict, guidance: str = "") -> str:
+        """A broker-facing justification. Must not contain dollar figures."""
+
+    async def propose_rules(
+        self, text: str, context: dict | None = None, guidance: str = ""
+    ) -> list[dict]:
+        """Proposals only — validated, grounded and human-approved before use."""
+</code></pre>
+</figure>
+
+<p>
+  <code>dict</code>, <code>str</code>, <code>list[dict]</code>. There is no method that returns a
+  number, so there is no call site where a model's number could be assigned to a figure. Swapping
+  in a different model cannot change a single dollar in the system.
+</p>
+
+<h3>Boundary 2 — the model proposes rules, humans decide</h3>
+
+<div class="callout why">
+  <span class="tag">rules_admin/</span>
+  The rule-update feature could easily have broken boundary 1: if a model can edit the rate table,
+  it can set a duty rate, and the first boundary becomes decorative. So the model writes only to
+  <code>rule_changes</code> — a staging table that is inert by construction. Reaching a rate table
+  requires schema validation, reference checks, a grounding check against the source text, a human
+  approval, and an explicit activation.
+</div>
+
+<figure class="diagram">
+  <svg viewBox="0 0 720 250" role="img" aria-label="Rule proposal lifecycle from ingestion to activation">
+    <defs>
+      <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+
+    <rect x="8" y="30" width="128" height="52" rx="10" fill="var(--surface-sunken)" stroke="var(--line)"/>
+    <text x="72" y="52" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--ink)">customs notice</text>
+    <text x="72" y="68" text-anchor="middle" font-size="10" fill="var(--muted)">paste / file / URL</text>
+
+    <line x1="140" y1="56" x2="176" y2="56" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#a3)"/>
+
+    <rect x="180" y="30" width="128" height="52" rx="10" fill="var(--violet-soft)" stroke="var(--violet)"/>
+    <text x="244" y="52" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--violet)">local model</text>
+    <text x="244" y="68" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">proposes + quotes</text>
+
+    <line x1="312" y1="56" x2="348" y2="56" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#a3)"/>
+
+    <rect x="352" y="16" width="180" height="80" rx="10" fill="var(--amber-soft)" stroke="var(--amber)"/>
+    <text x="442" y="36" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--amber)">rule_changes</text>
+    <text x="442" y="53" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">schema · references</text>
+    <text x="442" y="68" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">grounding · scoring</text>
+    <text x="442" y="86" text-anchor="middle" font-size="10" font-weight="600" fill="var(--amber)">inert — affects nothing</text>
+
+    <line x1="536" y1="56" x2="572" y2="56" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#a3)"/>
+    <rect x="576" y="30" width="132" height="52" rx="10" fill="var(--accent-soft)" stroke="var(--accent)"/>
+    <text x="642" y="52" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--accent)">human review</text>
+    <text x="642" y="68" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">approve / reject</text>
+
+    <path d="M 642 86 L 642 128 L 442 128 L 442 152" fill="none" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#a3)"/>
+
+    <rect x="352" y="156" width="180" height="66" rx="10" fill="var(--green-soft)" stroke="var(--green)" stroke-width="2"/>
+    <text x="442" y="178" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--green)">activate</text>
+    <text x="442" y="195" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">closes the old row,</text>
+    <text x="442" y="210" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">inserts the new one</text>
+
+    <line x1="348" y1="189" x2="300" y2="189" stroke="var(--green)" stroke-width="1.5" marker-end="url(#a3)"/>
+    <text x="222" y="185" text-anchor="middle" font-size="11" font-weight="600" fill="var(--green)">tariff_rates</text>
+    <text x="222" y="201" text-anchor="middle" font-size="10" fill="var(--muted)">now dated + versioned</text>
+
+    <path d="M 352 210 Q 300 240 250 226" fill="none" stroke="var(--red)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#a3)"/>
+    <text x="200" y="232" text-anchor="middle" font-size="10" fill="var(--red)">rollback</text>
+  </svg>
+  <figcaption>
+    Because activation records what it closed, it is reversible. Rollback deletes the rows it
+    inserted and re-opens the rows it closed, restoring the exact prior state.
+  </figcaption>
+</figure>
+
+<h2>Layers</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Layer</th><th>Knows about</th><th>Must not</th></tr></thead>
+<tbody>
+<tr>
+  <td><code>api/</code></td>
+  <td>HTTP, request models, status codes</td>
+  <td>Contain arithmetic or business rules</td>
+</tr>
+<tr>
+  <td><code>pipeline/</code></td>
+  <td>Orchestration, the database, retrieval, the LLM</td>
+  <td>Compute a figure itself — it delegates to <code>rules/</code></td>
+</tr>
+<tr>
+  <td><code>rules/</code></td>
+  <td>Pure arithmetic over dicts and Decimals</td>
+  <td>Touch the database, the network, or the LLM</td>
+</tr>
+<tr>
+  <td><code>rules_admin/</code></td>
+  <td>Validation, versions, activation</td>
+  <td>Let anything reach a rate table unapproved</td>
+</tr>
+<tr>
+  <td><code>llm/</code></td>
+  <td>Prompts and provider APIs</td>
+  <td>Return a number</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  The <code>rules/</code> constraint is the one worth defending in review. It is why all 72 unit
+  tests run in about a second with no database: the rules engine takes plain dicts in and returns
+  Decimals out, so testing it needs no fixtures, no container, and no mocking.
+</p>
+
+<h2>Two parameters that thread through everything</h2>
+
+<p>
+  Nearly every function below the API layer takes these two arguments. They are not optional
+  context — they change the answer.
+</p>
+
+<dl class="defs">
+  <dt><code>jurisdiction</code> — which tariff schedule applies</dt>
+  <dd>
+    A tariff item only means something inside an importing country's schedule.
+    <code>8528.52</code> in the Canadian schedule is a different row, with a different rate, from
+    <code>8528.52</code> in the US one. Every reference table is keyed by
+    <code>jurisdiction_iso</code>, and a knowledge-graph edge may never cross between them.
+  </dd>
+  <dt><code>as_of</code> — which edition of the rules was in force</dt>
+  <dd>
+    Every rate-bearing row carries <code>[effective_from, effective_to)</code>. Re-costing an
+    eighteen-month-old entry is a different argument, not a different code path.
+  </dd>
+</dl>
+
+<p>
+  There is one shared SQL predicate for the second one, so that the date semantics cannot drift
+  between lookups:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/retrieve.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# The predicate every date-versioned lookup shares.
+IN_FORCE = ("(%(as_of)s >= {t}.effective_from AND "
+            "({t}.effective_to IS NULL OR %(as_of)s < {t}.effective_to))")
+</code></pre>
+</figure>
+
+<p>
+  Note the asymmetry: <code>&gt;=</code> on the start, <code>&lt;</code> on the end. A rule that
+  ends on 2026-01-01 and one that starts on 2026-01-01 do not overlap on that day. Half-open
+  intervals are the only way to represent contiguous rule periods without a gap or a
+  double-count.
+</p>
+
+<h2>Request lifecycle: a what-if</h2>
+
+<p>
+  This is the hottest path in the product — it fires on every keystroke in the workbench. Tracing
+  it once shows how the layers cooperate.
+</p>
+
+<ol class="steps">
+<li>
+  <strong>POST /api/products/1/whatif</strong>
+  <p>
+    <code>api/workbench.py</code> validates the body into a Pydantic <code>WhatIfIn</code> and calls
+    <code>pipeline.whatif.what_if()</code>. No logic here at all.
+  </p>
+</li>
+<li>
+  <strong>Load the scenario</strong>
+  <p>
+    <code>orchestrator.load_scenario()</code> reads the product, applies the caller's overrides
+    <em>in memory</em> (never persisted), resolves the jurisdiction and costing date, and looks up
+    the current rate row and the measures covering it.
+  </p>
+</li>
+<li>
+  <strong>Gather candidates</strong>
+  <p>
+    Three independent sources: reclassifications (graph-vetted plus vector-only),
+    treatment claims the origin qualifies for, and relief programmes — the last of which stay
+    silent unless the scenario asserts the facts they need.
+  </p>
+</li>
+<li>
+  <strong>Cost each one</strong>
+  <p>
+    <code>rules.engine.evaluate()</code> assesses duty on both sides, scores confidence from
+    structural signals, applies the gate, and builds the provenance list. Pure function.
+  </p>
+</li>
+<li>
+  <strong>Add tax and margin</strong>
+  <p>
+    <code>rules.tax.assess_taxes()</code> then <code>rules.margin.apply_option()</code>. The
+    saving is split between a customer price cut and a company margin uplift.
+  </p>
+</li>
+<li>
+  <strong>Return</strong>
+  <p>
+    Baseline, options sorted by company benefit, and a <code>coverage</code> block noting anything
+    that could not be costed on the chosen date.
+  </p>
+</li>
+</ol>
+
+<div class="callout">
+  <span class="tag">No LLM in this path</span>
+  <code>what_if()</code> is stateless, writes nothing, and calls no model. That is what makes it
+  safe to call on every slider move. Model-written rationales are generated only by
+  <code>optimize_product()</code> and <code>finalize()</code>, which run once rather than per
+  keystroke.
+</div>
+
+<h2>Why recompute on the server at all?</h2>
+
+<p>
+  A reasonable alternative is to send the rate table to the browser and recompute there — instant
+  feedback, no network round trip. This system deliberately does not.
+</p>
+
+<div class="callout why">
+  <span class="tag">Why it works this way</span>
+  A second implementation of duty arithmetic in TypeScript is a second implementation that can
+  disagree with the first. The moment the browser's number and the filed number differ — through
+  a float rounding difference, a stale rate, a missed surtax — you have a credibility problem
+  that is very hard to debug and very expensive to be wrong about. One implementation, in one
+  language, with one rounding mode. The round trip costs about 30ms and is debounced at 280ms.
+</div>
+
+<p>
+  The same reasoning drives <code>finalize()</code>: it re-derives every figure server-side and
+  ignores the numbers the client sends. The client's figures are a display artifact.
+</p>
+
+<h2>Where state lives</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>State</th><th>Where</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>Reference data (rates, measures, taxes)</td><td>Postgres, date-versioned</td><td>The system of record. Never updated in place.</td></tr>
+<tr><td>Knowledge graph</td><td>Apache AGE, in the same database</td><td>A <em>projection</em>, rebuilt from the tables by setup. Cannot drift.</td></tr>
+<tr><td>Embeddings</td><td><code>VECTOR(384)</code> columns</td><td>Rebuilt by setup. Provider-dependent.</td></tr>
+<tr><td>Scenario overrides</td><td>Nowhere — request-scoped</td><td>Applied in memory. Only <code>finalize()</code> persists.</td></tr>
+<tr><td>Recommendations</td><td>Postgres</td><td>Superseded, never deleted. Decision history is the fine-tuning set.</td></tr>
+<tr><td>Costing basis (jurisdiction, date)</td><td>React context</td><td>App-wide so no screen can disagree with another.</td></tr>
+<tr><td>Theme</td><td><code>localStorage</code></td><td>Applied before first paint.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Dependencies, and what is deliberately absent</h2>
+
+<div class="cards">
+  <div class="card">
+    <h4>Backend</h4>
+    <p>FastAPI, psycopg 3, pgvector, numpy, PyMuPDF, openpyxl, pydantic-settings, httpx. No ORM — the queries are date-scoped joins that SQL expresses better than an ORM would.</p>
+  </div>
+  <div class="card">
+    <h4>Frontend</h4>
+    <p>React and React DOM. That is the entire dependency list. No router, no state library, no component library, no chart library, no D3.</p>
+  </div>
+  <div class="card">
+    <h4>Why so little</h4>
+    <p>The charts are ~40 lines of SVG; the force layout is ~50. A charting library would have been more code to configure than to write, and would have needed theming anyway.</p>
+  </div>
+</div>
+
+<h2>Where to go next</h2>
+
+<div class="cards">
+  <a class="card" href="data-model.html"><h4>Data model →</h4><p>The 25 tables, and the two ideas that explain all of them.</p></a>
+  <a class="card" href="rules-engine.html"><h4>The rules engine →</h4><p>Boundary 1 in detail, module by module.</p></a>
+  <a class="card" href="rule-updates.html"><h4>Rule updates →</h4><p>Boundary 2 in detail, including the grounding check.</p></a>
+</div>
+
+</main>
+</body>
+</html>

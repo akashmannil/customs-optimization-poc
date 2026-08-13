@@ -263,6 +263,19 @@ validation, rule-proposal validation, instrument parsing), no DB required.
 
 End-to-end verification is manual — see the numbered list in the README.
 
+## Documentation site
+
+`docs/` is a static, dependency-free docs site (open `docs/index.html` directly;
+no server needed). 14 pages: domain primer, architecture, data model, rules
+engine, pipeline, graph, rule updates, API reference, frontend, testing,
+gotchas, glossary. `docs/assets/docs.js` renders the shared nav, TOC, search and
+syntax highlighting from one `NAV` definition — add a page there when you add
+one to disk.
+
+**Keep it true.** Line counts, endpoint counts, table counts and the worked
+example were read from the running system, not written from memory. If you
+change a quoted snippet in the code, the doc that quotes it is stale.
+
 ## Data honesty
 
 All tariff items, rates, treatments, surtax orders, SIMA findings, taxes and

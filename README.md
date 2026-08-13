@@ -29,6 +29,10 @@ Three things make it more than a classifier:
    schema-validated, checked against the sentence it claims to have read it from,
    scored on structural evidence, and reviewed by a person before activation.
 
+📖 **Full documentation:** open [`docs/index.html`](docs/index.html) in a browser. It needs no
+server — a beginner-friendly walkthrough of the domain, the architecture and every module, with
+code snippets and the reasoning behind each decision.
+
 ---
 
 ## Quick start

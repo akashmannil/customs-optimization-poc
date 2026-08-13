@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glossary · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Working on it</div>
+<h1>Glossary</h1>
+<p class="lede">
+  Every domain term and every codebase term in one place. Customs vocabulary first, then the names
+  this system invented.
+</p>
+
+<h2>Customs terms</h2>
+
+<dl class="defs">
+
+<dt>Ad valorem</dt>
+<dd>
+  A duty rate expressed as a percentage of value. Most rates are this. Stored as a fraction —
+  <code>0.065</code>, not <code>6.5</code>.
+</dd>
+
+<dt>Advance ruling</dt>
+<dd>
+  A binding determination obtained from the border agency <em>before</em> importing, confirming how
+  goods will be classified. The strongest evidence a recommendation can carry; worth +0.20 of
+  confidence in <code>engine.confidence_score</code>.
+</dd>
+
+<dt>Anti-dumping duty</dt>
+<dd>
+  Additional duty under Canada's <em>Special Import Measures Act</em>, offsetting goods sold into
+  Canada below their home-market price. Modeled as <code>trade_measures.kind = 'sima_ad'</code>.
+  Often 30–70%.
+</dd>
+
+<dt>Bonded warehouse</dt>
+<dd>
+  A licensed facility where goods sit without duty being paid until they are released for domestic
+  sale. It <b>defers</b> duty; it does not reduce it. Valued here as the financing cost of the
+  deferred money.
+</dd>
+
+<dt>CBSA</dt>
+<dd>Canada Border Services Agency. Administers the Customs Tariff.</dd>
+
+<dt>CBP</dt>
+<dd>US Customs and Border Protection. Administers the HTSUS.</dd>
+
+<dt>CETA</dt>
+<dd>
+  Canada–European Union Comprehensive Economic and Trade Agreement. Its treatment column is
+  <code>CEUT</code>; a claim is supported by an origin declaration on the invoice.
+</dd>
+
+<dt>CITT</dt>
+<dd>
+  Canadian International Trade Tribunal. Hears classification appeals and makes the injury findings
+  that put SIMA duties in force.
+</dd>
+
+<dt>Countervailing duty</dt>
+<dd>
+  Additional duty offsetting foreign subsidies. <code>trade_measures.kind = 'sima_cvd'</code>. Can
+  apply alongside anti-dumping duty on the same goods — the steel line in the seed data carries
+  both.
+</dd>
+
+<dt>CPTPP</dt>
+<dd>
+  Comprehensive and Progressive Agreement for Trans-Pacific Partnership. Treatment column
+  <code>CPTPT</code>. Members here include Japan, Vietnam, Australia, New Zealand, Mexico and Chile.
+</dd>
+
+<dt>CUSMA / USMCA</dt>
+<dd>
+  The Canada–United States–Mexico Agreement. Called CUSMA in Canada and USMCA in the US — the same
+  agreement. Gives the <code>UST</code> and <code>MXT</code> columns in the Canadian tariff.
+</dd>
+
+<dt>De minimis</dt>
+<dd>
+  A value threshold below which duty or tax is not collected, typically for courier shipments.
+  Modeled as a manual lever.
+</dd>
+
+<dt>Drawback</dt>
+<dd>
+  A refund of duty already paid on goods that are subsequently exported. Canada refunds 100%; the
+  US refunds 99%. Contrast with the Duties Relief Program, which avoids paying in the first place.
+</dd>
+
+<dt>Duties Relief Program</dt>
+<dd>
+  Canadian programme (Customs Tariff s.89) allowing goods destined for re-export to be imported
+  without paying duty or surtax. Requires a licence and audited inventory controls — which is why
+  the lever is gated to human review.
+</dd>
+
+<dt>Duty-paid value</dt>
+<dd>
+  Value for duty + duty + surtax + SIMA. The base GST/HST is charged on. This is why a duty saving
+  also reduces the tax cheque.
+</dd>
+
+<dt>First-sale valuation</dt>
+<dd>
+  A US technique allowing an earlier, lower price in a multi-tier transaction to be declared as
+  the transaction value. <b>Not available in Canada</b>, which values on the last sale to a
+  purchaser in Canada. The lever is jurisdiction-scoped for this reason.
+</dd>
+
+<dt>FTZ</dt>
+<dd>Foreign-Trade Zone. The US analogue of a bonded warehouse.</dd>
+
+<dt>General Interpretative Rules</dt>
+<dd>
+  The formal hierarchy for resolving classification disputes. Rule 3(a) — the most specific
+  description wins over a more general one — is the basis for several alternative classifications
+  in the seed data.
+</dd>
+
+<dt>GPT / LDCT</dt>
+<dd>
+  General Preferential Tariff and Least Developed Country Tariff. Unilateral Canadian preferences
+  for developing and least-developed countries. Beneficiary lists change by order-in-council, which
+  is why <code>treatment_eligibility</code> is date-versioned.
+</dd>
+
+<dt>GST / HST / PST / QST</dt>
+<dd>
+  Canadian sales taxes. GST is federal at 5%. HST is the harmonized rate in some provinces (13–15%)
+  and <b>replaces</b> GST rather than stacking on it. PST and QST are provincial. GST/HST is
+  recoverable by a registrant; provincial tax generally is not.
+</dd>
+
+<dt>Harmonized System</dt>
+<dd>
+  The international catalogue of tradeable goods maintained by the World Customs Organization. The
+  first six digits are identical worldwide; countries add their own digits after that.
+</dd>
+
+<dt>HTSUS</dt>
+<dd>Harmonized Tariff Schedule of the United States. The US tariff.</dd>
+
+<dt>Input tax credit</dt>
+<dd>
+  The mechanism by which a GST-registered business reclaims the GST/HST it paid. This is why
+  recoverable tax is working capital rather than cost, and why it is excluded from landed cost.
+</dd>
+
+<dt>Landed cost</dt>
+<dd>
+  The total cost of getting goods into your warehouse: goods + freight + duty + non-recoverable
+  tax. Recoverable tax is deliberately excluded.
+</dd>
+
+<dt>MFN</dt>
+<dd>
+  Most-Favoured-Nation. The default tariff treatment for WTO members, and the column a shipment
+  falls to when no preference is claimed. Most avoidable overpayment is a shipment sitting on MFN
+  when it qualified for something better.
+</dd>
+
+<dt>MPF / HMF</dt>
+<dd>
+  US Merchandise Processing Fee and Harbor Maintenance Fee. User fees on entered value, not
+  recoverable. MPF has a per-entry floor and cap, which is why <code>tax_rates</code> has
+  <code>min_amount</code> and <code>max_amount</code> columns.
+</dd>
+
+<dt>Origin</dt>
+<dd>
+  Where goods were made or substantially transformed — often not where they were shipped from.
+  Decides which treatment columns are available.
+</dd>
+
+<dt>Remission</dt>
+<dd>
+  Relief from a surtax, granted on application where the order has a remission framework. Specific
+  to the goods and the importer, hence discretionary and always gated.
+</dd>
+
+<dt>Rules of origin</dt>
+<dd>
+  The tests deciding whether goods "originate" in a country for preference purposes — tariff shift,
+  regional value content, or both. Much stricter than "shipped from there".
+</dd>
+
+<dt>SIMA</dt>
+<dd>
+  Special Import Measures Act. The Canadian statute under which anti-dumping and countervailing
+  duties are imposed.
+</dd>
+
+<dt>Specific rate</dt>
+<dd>
+  A duty rate per unit rather than per dollar — "$0.90 per pair". Can combine with an ad-valorem
+  rate, which is called a compound rate.
+</dd>
+
+<dt>Surtax</dt>
+<dd>
+  Additional duty imposed by order-in-council as a trade-policy measure. Stacks on the tariff rate,
+  survives a preference claim, and is scoped by HS prefix — which is why reclassifying outside the
+  prefix escapes it entirely.
+</dd>
+
+<dt>Tariff item</dt>
+<dd>
+  The 10-digit code identifying goods in a national tariff. Carries the rates. Jurisdiction-scoped:
+  the same eight digits mean different things in the Canadian and US schedules.
+</dd>
+
+<dt>Tariff treatment</dt>
+<dd>
+  Which rate column applies, decided by origin. MFN, GPT, LDCT, UST, MXT, CEUT, UKT, CPTPT, KRT,
+  CIAT, GT. The single most important structural idea in the Canadian tariff.
+</dd>
+
+<dt>Value for duty</dt>
+<dd>
+  The declared value the rate is applied to. Usually the transaction value, with adjustments.
+</dd>
+
+</dl>
+
+<h2>Terms from this codebase</h2>
+
+<dl class="defs">
+
+<dt><code>as_of</code></dt>
+<dd>
+  The date whose rules apply. Threads through every lookup. Not a filter — it changes the answer,
+  because rate rows carry <code>[effective_from, effective_to)</code>.
+</dd>
+
+<dt><code>always_review</code></dt>
+<dd>
+  A lever flag forcing human review regardless of confidence. Used for programme levers whose
+  arithmetic is exact but whose eligibility is discretionary. Confidence measures evidence; this
+  measures authority.
+</dd>
+
+<dt><code>Candidate</code></dt>
+<dd>
+  A proposed change, with a <code>RateSpec</code> on both sides plus the structural evidence
+  supporting it. The input to <code>engine.evaluate()</code>.
+</dd>
+
+<dt><code>coverage</code></dt>
+<dd>
+  A block on the what-if response reporting options that could not be costed on the chosen date —
+  usually a gap in loaded rate history rather than a real absence. A historical view must not
+  quietly lose options.
+</dd>
+
+<dt><code>customer_share</code></dt>
+<dd>
+  The fraction of a saving passed to the customer as a price cut. The remainder is company margin.
+  The two parts always sum exactly to the saving.
+</dd>
+
+<dt><code>direct_saving</code></dt>
+<dd>
+  Used by levers that do not change the rate structure — relief programmes and deferral. They
+  supply a saving directly rather than a proposed <code>RateSpec</code>.
+</dd>
+
+<dt><code>graph_confirmed</code></dt>
+<dd>
+  Whether a supporting edge exists in the knowledge graph. Worth +0.30 confidence on a
+  reclassification. Its absence is what makes a candidate a <code>SEMANTIC_MATCH</code>.
+</dd>
+
+<dt>Grounding</dt>
+<dd>
+  The check that a proposed rule's figure actually appears in the source sentence the model quoted.
+  Tri-state: <code>true</code>, <code>false</code>, or <code>null</code> when there is nothing
+  numeric to check.
+</dd>
+
+<dt><code>jurisdiction</code></dt>
+<dd>
+  The importing country whose tariff applies — <code>CA</code> or <code>US</code>. Keys every
+  reference table.
+</dd>
+
+<dt>Lever</dt>
+<dd>
+  A named, enumerable way to reduce cost. The catalog is closed and jurisdiction-scoped so every
+  suggestion is auditable rather than open-ended.
+</dd>
+
+<dt><code>local_first</code></dt>
+<dd>
+  Whether inference stays on this machine. True for <code>mock</code> and <code>ollama</code>,
+  false for <code>anthropic</code>. Surfaced in <code>/api/health</code> and in the UI header.
+</dd>
+
+<dt><code>MeasureCharge</code></dt>
+<dd>
+  One additional-duty measure costed against a line, with its own amount and authority reference —
+  so the UI can show what each instrument costs instead of one opaque total.
+</dd>
+
+<dt>Provenance</dt>
+<dd>
+  The list of rate rows, measures, rulings and rule versions behind a figure. Attached to every
+  recommendation and plan; rendered as the hover tooltip.
+</dd>
+
+<dt><code>RateSpec</code></dt>
+<dd>
+  One side of a comparison: treatment column, ad-valorem rate, specific rate, and the measures that
+  stack on it.
+</dd>
+
+<dt>Rule version</dt>
+<dd>
+  A named, dated bundle of reference-data changes. Lifecycle: draft → active → superseded, or
+  rejected. Stamped onto every rate row it creates.
+</dd>
+
+<dt><code>SEMANTIC_MATCH</code></dt>
+<dd>
+  The graph-path label for a candidate found only by vector similarity, with no supporting edge.
+  Labelled honestly and scored below the auto-approve threshold.
+</dd>
+
+<dt><code>superseded</code></dt>
+<dd>
+  The status a recommendation takes when re-optimization replaces it. Never deleted:
+  <code>corrections</code> references it, and decision history is the future fine-tuning set.
+</dd>
+
+<dt><code>survives_preference</code></dt>
+<dd>
+  Whether a measure remains after a preferential treatment is claimed. Almost always true. Getting
+  it wrong over-values preference claims by a large multiple.
+</dd>
+
+<dt><code>tax_float</code></dt>
+<dd>
+  Recoverable GST/HST — money paid at release and reclaimed later. Reported separately and
+  deliberately excluded from landed cost and margin.
+</dd>
+
+<dt>Trust boundary</dt>
+<dd>
+  Used for two things in this codebase. <code>rules/</code> is where every dollar figure is
+  computed and where no model output may reach. <code>rules_admin/</code> is where a model may
+  propose rule data and where nothing reaches a rate table without validation, grounding and human
+  approval.
+</dd>
+
+</dl>
+
+<h2>Abbreviations</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Short</th><th>Long</th></tr></thead>
+<tbody>
+<tr><td>AD / CVD</td><td>Anti-dumping / countervailing duty</td></tr>
+<tr><td>AGE</td><td>Apache AGE — the graph extension for Postgres</td></tr>
+<tr><td>CIAT</td><td>Canada–Israel Agreement Tariff</td></tr>
+<tr><td>CEUT</td><td>Canada–European Union Tariff (CETA)</td></tr>
+<tr><td>COGS</td><td>Cost of goods sold</td></tr>
+<tr><td>CPTPT</td><td>CPTPP Tariff</td></tr>
+<tr><td>GT</td><td>General Tariff — the residual column</td></tr>
+<tr><td>HNSW</td><td>Hierarchical Navigable Small World — the pgvector index type used</td></tr>
+<tr><td>HS</td><td>Harmonized System</td></tr>
+<tr><td>ITC</td><td>Input tax credit</td></tr>
+<tr><td>KRT</td><td>Korea Tariff (CKFTA)</td></tr>
+<tr><td>MXT</td><td>Mexico Tariff (CUSMA)</td></tr>
+<tr><td>SOR</td><td>Statutory Orders and Regulations — how Canadian orders are numbered</td></tr>
+<tr><td>UKT</td><td>United Kingdom Tariff (CUKTCA)</td></tr>
+<tr><td>UST</td><td>United States Tariff (CUSMA)</td></tr>
+<tr><td>VFD</td><td>Value for duty</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

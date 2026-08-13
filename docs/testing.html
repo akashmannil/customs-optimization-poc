@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Testing &amp; verification · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Working on it</div>
+<h1>Testing &amp; verification</h1>
+<p class="lede">
+  72 unit tests across seven files, running in about a second with no database. Plus a manual
+  end-to-end checklist for the parts that genuinely need a running system.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+.\.venv\Scripts\python -m pytest -q
+# 72 passed in 1.30s
+</code></pre>
+</figure>
+
+<h2>What is tested, and what is not</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>File</th><th class="num">Lines</th><th>Covers</th></tr></thead>
+<tbody>
+<tr><td><code>test_duty.py</code></td><td class="num">55</td><td>Ad-valorem, compound and specific rates; rounding; saving across rate structures.</td></tr>
+<tr><td><code>test_tax.py</code></td><td class="num">72</td><td>HST replacing GST; PST stacking; recoverable split; MPF floor and cap.</td></tr>
+<tr><td><code>test_margin.py</code></td><td class="num">55</td><td>Landed cost, margin, the customer/company split.</td></tr>
+<tr><td><code>test_engine.py</code></td><td class="num">147</td><td>Confidence, gating, surtax escape, preference survival, provenance.</td></tr>
+<tr><td><code>test_extract.py</code></td><td class="num">102</td><td>Line anchoring, header rows, 10-digit items, destination and province.</td></tr>
+<tr><td><code>test_rule_schemas.py</code></td><td class="num">133</td><td>Unit conversion, grounding, structural scoring, target/table mapping.</td></tr>
+<tr><td><code>test_rule_parser.py</code></td><td class="num">147</td><td>The offline instrument parser: wrapping, measure kinds, withdrawals.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout">
+  <span class="tag">The pattern</span>
+  Every test targets one of the two trust boundaries. Nothing tests the API routers, the database
+  layer, or React. That is a deliberate allocation: the boundaries are where a bug becomes a wrong
+  number on a legal filing, and everything else is ordinary plumbing whose failures are loud.
+</div>
+
+<h2>Why no database in the tests</h2>
+
+<p>
+  <code>rules/</code> imports nothing but the standard library and its own config. It takes plain
+  dicts in and returns Decimals out. So a test looks like this, with no fixture, no container, and
+  no mock:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _product(dest="CA"):
+    return {"id": 1, "sku": "SHOE-1", "declared_value": Decimal("78.00"),
+            "unit_count": 1200, "origin_iso": "MX", "dest_iso": dest}
+
+
+def _measure(name, prefix_rate, ref="SOR/2024-X", survives=True, remission=False):
+    return {"kind": "surtax", "name": name, "authority_ref": ref,
+            "ad_valorem": Decimal(str(prefix_rate)), "specific_rate": Decimal("0"),
+            "survives_preference": survives, "remission_available": remission,
+            "rule_version": "CBSA-SURTAX-2024-10-01", "effective_from": "2024-10-01"}
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why this is worth the discipline</span>
+  A test suite that needs Docker is a test suite people run less often. Keeping the trust boundary
+  free of I/O means the tests that matter most are also the cheapest to run — which is what makes
+  it reasonable to run them on every change rather than before a commit.
+</div>
+
+<h2>Tests that pin domain rules</h2>
+
+<p>
+  These are the ones worth reading, because each encodes something about customs that would
+  otherwise live only in someone's head.
+</p>
+
+<h3>Escaping a measure beats improving a rate</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_escaping_a_surtax_dominates_the_base_rate_difference():
+    """The commercial point of the Canadian model: a 5% -> 0% base-rate move is
+    worth far less than the 75% surtax the same move escapes."""
+    surtax = _measure("Surtax Order — TV apparatus", "0.75", "SOR/2024-TV")
+    c = Candidate(
+        lever="hs_reclassification",
+        from_hs="8528.72.00.00", to_hs="8528.52.00.00",
+        current=RateSpec("MFN", Decimal("0.05"), measures=[surtax]),
+        proposed=RateSpec("MFN", Decimal("0.00"), measures=[]),
+        similarity=0.9, graph_confirmed=True, has_ruling=True,
+    )
+    rec = engine.evaluate({"id": 2, "declared_value": Decimal("100.00"),
+                           "unit_count": 100, "dest_iso": "CA"}, c)
+    assert rec["current_duty"] == Decimal("8000.00")     # 500 base + 7,500 surtax
+    assert rec["proposed_duty"] == Decimal("0.00")
+    assert rec["saving"] == Decimal("8000.00")
+    removed = [p for p in rec["provenance"] if p.get("removed")]
+    assert len(removed) == 1
+</code></pre>
+</figure>
+
+<h3>A preference does not remove a surviving measure</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_preference_claim_does_not_remove_a_surviving_measure():
+    """A preferential treatment replaces the schedule rate but not a surtax."""
+    surtax = _measure("Surtax Order — steel", "0.25", "SOR/2024-STEEL")
+    c = Candidate(
+        lever="tariff_treatment_claim",
+        current=RateSpec("MFN", Decimal("0.05"), measures=[surtax]),
+        proposed=RateSpec("CPTPT", Decimal("0.00"), measures=[surtax]),
+        eligibility_confirmed=True, graph_confirmed=True, similarity=1.0,
+    )
+    rec = engine.evaluate({...}, c)
+    # 10,000 value: (500 + 2500) -> (0 + 2500). Only the base rate goes.
+    assert rec["saving"] == Decimal("500.00")
+</code></pre>
+</figure>
+
+<p>
+  The surtax appears in <em>both</em> <code>RateSpec</code>s. That is the rule expressed as data
+  rather than as a branch in the arithmetic, and the test is what stops someone "simplifying" it
+  away.
+</p>
+
+<h3>Programme levers never auto-approve</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_program_levers_never_auto_approve():
+    """Relief programmes are deterministic arithmetic but discretionary eligibility,
+    so they are gated to human review regardless of structural confidence."""
+    c = Candidate(
+        lever="duty_relief_program",
+        current=RateSpec("MFN", Decimal("0.05")),
+        proposed=None, direct_saving=Decimal("400.00"),
+    )
+    rec = engine.evaluate({...}, c)
+    assert rec["saving"] == Decimal("400.00")
+    assert rec["proposed_duty"] == Decimal("100.00")   # 500 duty - 400 relieved
+    assert rec["confidence"] &gt;= settings.confidence_threshold   # well evidenced
+    assert rec["status"] == "needs_review"                      # but still gated
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag">This test caught a design mistake</span>
+  It originally failed. Programme levers scored 0.60 — below the 0.70 threshold — so the assertion
+  that they clear the threshold <em>and</em> are still gated could not hold. The fix was not to
+  relax the test but to raise the score to 0.75, because the evidence genuinely is strong: the
+  programme exists in the reference data and the arithmetic is exact. The gate does the gating;
+  the confidence stays honest. Writing the test as "high confidence, still blocked" is what forced
+  that distinction into the open.
+</div>
+
+<h3>HST replaces GST; PST stacks</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_tax.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_hst_province_replaces_the_federal_gst():
+    picked = tax.select_applicable(CA_ROWS, "ON")
+    assert [r["kind"] for r in picked] == ["hst"]
+
+
+def test_pst_province_stacks_on_the_federal_gst():
+    picked = tax.select_applicable(CA_ROWS, "BC")
+    assert [r["kind"] for r in picked] == ["gst", "pst"]
+
+
+def test_recoverable_tax_is_split_out_of_landed_cost():
+    # BC: 5% GST recoverable + 7% PST not recoverable, both on 1,100.
+    a = tax.assess_taxes(CA_ROWS, Decimal("1000.00"), Decimal("100.00"), "BC")
+    assert a.total == Decimal("132.00")
+    assert a.recoverable == Decimal("55.00")
+    assert a.non_recoverable == Decimal("77.00")
+</code></pre>
+</figure>
+
+<h3>The US fee respects its floor and cap</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_tax.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_us_merchandise_processing_fee_respects_its_floor_and_cap():
+    rows = [_row("FED", "mpf", "0.003464", basis="value_for_duty",
+                 min_amount=Decimal("32.71"), max_amount=Decimal("634.62"))]
+    tiny = tax.assess_taxes(rows, Decimal("500.00"), Decimal("0"), "FED")
+    assert tiny.total == Decimal("32.71")        # floor
+    huge = tax.assess_taxes(rows, Decimal("1000000.00"), Decimal("0"), "FED")
+    assert huge.total == Decimal("634.62")       # cap
+    mid = tax.assess_taxes(rows, Decimal("100000.00"), Decimal("0"), "FED")
+    assert mid.total == Decimal("346.40")
+</code></pre>
+</figure>
+
+<p>
+  This test also found the double-count bug: passing <code>"FED"</code> as the region matched both
+  the federal list and the regional list, and charged the fee twice.
+</p>
+
+<h2>Regression tests for real bugs</h2>
+
+<p>
+  Three tests exist because something went wrong. Each names the failure in its docstring, so the
+  next person understands what the assertion is defending.
+</p>
+
+<h3>A header row stealing the declared value</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_a_header_row_does_not_steal_the_declared_value():
+    """The bug this guards: a 'Field,Value' header parsed to 'Field&lt;TAB&gt;Value'
+    let the bare 'value' label pair with the *next* line's number, turning a
+    $245.00 declared value into 32 — and every figure downstream with it."""
+    text = (
+        "Field\tValue\n"
+        "Description\t32-inch 4K UHD computer monitor\n"
+        "SKU\tMON-32-4K-V2\n"
+        "Declared value\t$245.00\n"
+        "Quantity\t400\n"
+    )
+    f = heuristic_fields(text)
+    assert f["declared_value"] == 245.0
+
+
+def test_a_label_never_pairs_with_a_number_on_another_line():
+    text = "Unit price\nSomething else entirely\n900\n"
+    assert "declared_value" not in heuristic_fields(text)
+
+
+def test_the_most_specific_value_label_wins():
+    text = "Price\t99.00\nDeclared value\t245.00\n"
+    assert heuristic_fields(text)["declared_value"] == 245.0
+</code></pre>
+</figure>
+
+<h3>Wrapped lines separating a date from its rate</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_rule_parser.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_a_wrapped_sentence_keeps_its_effective_date_with_its_rate():
+    """The failure this guards: splitting on newlines separates 'effective
+    2027-01-01' from the rate two lines down, producing undated proposals."""
+    text = (
+        "1.1 Effective 2027-01-01, the Most-Favoured-Nation rate of customs duty for\n"
+        "tariff item 3926.90.99.90 is reduced to 4.5%.\n"
+    )
+    p = one(text, "tariff_rate")
+    assert p["payload"]["hs_code"] == "3926.90.99.90"
+    assert p["payload"]["ad_valorem"] == "4.5%"
+    assert p["payload"]["effective_from"] == "2027-01-01"
+</code></pre>
+</figure>
+
+<h3>Extraction inventing a destination</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_extraction_does_not_invent_a_destination():
+    """Which country's tariff applies decides every rate that follows, so it is
+    not something extraction may guess. When the document is silent the field
+    stays absent and the pipeline supplies the configured default."""
+    out = validated_fields({"description": "plates", "declared_value": 18.0})
+    assert "dest_iso" not in out
+</code></pre>
+</figure>
+
+<h2>Testing the rule-update boundary</h2>
+
+<p>
+  The grounding check is the load-bearing one, so it is tested from three directions:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_rule_schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_a_rate_present_in_the_excerpt_is_grounded():
+    report = schemas.ground_payload(
+        {"ad_valorem": Decimal("0.045")},
+        "Effective 2027-01-01, the Most-Favoured-Nation rate for tariff item "
+        "3926.90.99.90 is reduced to 4.5%.",
+    )
+    assert report["grounded"] is True
+
+
+def test_a_rate_absent_from_the_excerpt_is_flagged():
+    report = schemas.ground_payload({"ad_valorem": Decimal("0.25")}, "... reduced to 4.5%.")
+    assert report["grounded"] is False
+    assert "ad_valorem" in report["ungrounded_fields"]
+
+
+def test_a_proposal_with_no_numeric_fields_is_neither_grounded_nor_flagged():
+    """A beneficiary withdrawal carries no rate. Reporting that as ungrounded
+    would read as a failure it hasn't committed."""
+    report = schemas.ground_payload(
+        {"treatment_code": "GPT", "country_iso": "VN"},
+        "Vietnam is withdrawn from the list of beneficiaries of the GPT.",
+    )
+    assert report["grounded"] is None
+    assert report["no_numeric_fields"] is True
+</code></pre>
+</figure>
+
+<p>And the scoring is asserted as an ordering, not as magic constants:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_rule_schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_an_ungrounded_figure_is_penalised_below_a_missing_check():
+    ungrounded = schemas.change_confidence({..., "grounding": {
+        "checked": True, "grounded": False, "ungrounded_fields": ["ad_valorem"]}})
+    unchecked = schemas.change_confidence({..., "grounding": {"checked": False}})
+    assert ungrounded &lt; unchecked
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why assert an ordering</span>
+  Pinning exact scores makes the test brittle — every weighting tweak breaks it for no reason. The
+  <em>property</em> that matters is "a fabricated figure scores worse than an unverifiable one",
+  and that survives re-weighting. A test that asserts the intent rather than the arithmetic is a
+  test that stays useful.
+</div>
+
+<p>And one structural test that catches a whole class of future mistake:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_rule_schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_every_target_has_a_table_mapping():
+    """A payload schema without a table mapping would validate and then fail at
+    activation — the worst place to discover it."""
+    assert set(schemas.PAYLOADS) == set(schemas.TABLES)
+</code></pre>
+</figure>
+
+<h2>Manual end-to-end checklist</h2>
+
+<p>
+  Nine steps, all verified against a database rebuilt from scratch. Expected figures included, so
+  a wrong answer is obvious rather than plausible.
+</p>
+
+<ol class="steps">
+<li>
+  <strong>Health</strong>
+  <p><code>GET /api/health</code> → <code>setup_complete: true</code>, <code>local_first: true</code>, 116 graph nodes, 6 active rule versions.</p>
+</li>
+<li>
+  <strong>Dashboard reports per currency</strong>
+  <p><code>GET /api/dashboard</code> → a CAD block and a USD block, never a combined total. CAD duty ≈ 289,286; USD ≈ 14,875.</p>
+</li>
+<li>
+  <strong>Upload finds the surtax escape</strong>
+  <p>Upload <code>data/samples/monitor_invoice.csv</code> → declared value <b>245.0</b> (not 32), quantity 400, description with no <code>Description&lt;TAB&gt;</code> prefix, and one recommendation worth <b>CA$12,250</b>.</p>
+</li>
+<li>
+  <strong>Programme levers appear only when asserted</strong>
+  <p><code>POST /api/products/5/whatif</code> with <code>{"reexport_share": 0.4, "deferral_days": 90}</code> → five options: reclassification 139,308; relief and drawback 80,163.20 each; remission 61,100; deferral <b>3,953.25</b>. All <code>needs_review</code>.</p>
+</li>
+<li>
+  <strong>Origin shift removes the measure</strong>
+  <p><code>POST /api/products/1/whatif</code> with <code>origin_iso: "VN"</code> → baseline duty drops 18,750 → 7,500 and the measures list empties.</p>
+</li>
+<li>
+  <strong>Date control changes the rate</strong>
+  <p>Product 3 at 2025-06-01 → 7.5%; at today → 6.5%; after step 7, at 2027-06-01 → 4.5%.</p>
+</li>
+<li>
+  <strong>Full rule lifecycle</strong>
+  <p>Ingest the sample notice → 8 proposals, 7 grounded. Approve all, activate → 3 dated rows on <code>3926.90.99.90</code>. Roll back → 0 rows for that version and the previous row re-opened. Re-activate → restored exactly.</p>
+</li>
+<li>
+  <strong>Decisions survive re-optimization</strong>
+  <p>Approve a recommendation, re-optimize the product → 200, the row becomes <code>superseded</code>, and the <code>corrections</code> foreign key still joins it. <code>GET /api/corrections/export</code> emits valid JSONL.</p>
+</li>
+<li>
+  <strong>Export</strong>
+  <p><code>GET /api/plans/1/export</code> → XLSX with <b>eight</b> sections, including "Recoverable tax (working capital, not margin)" and "Sources &amp; rule versions".</p>
+</li>
+</ol>
+
+<h2>Frontend checks</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/</span><span class="lang">bash</span></figcaption>
+<pre><code class="lang-bash">
+npm run build    # tsc --noEmit && vite build
+</code></pre>
+</figure>
+
+<p>
+  There is no test runner. The typecheck plus a production build catches structural problems, and
+  because every API response is typed in <code>api.ts</code>, a backend response-shape change that
+  the frontend does not know about fails at compile time.
+</p>
+
+<div class="callout warn">
+  <span class="tag">Honest gap</span>
+  No automated frontend tests and no visual regression checks. The risk this leaves is presentation
+  rather than arithmetic — every figure is computed server-side and covered by the unit suite — but
+  it is a real gap. The currency-display bug reached the codebase and was caught only by an ad-hoc
+  render pass, which is exactly the kind of thing a small test suite would have caught earlier.
+</div>
+
+<h2>Adding a test</h2>
+
+<p>Two conventions worth following:</p>
+
+<ul>
+  <li>
+    <b>Name the behaviour, not the function.</b>
+    <code>test_escaping_a_surtax_dominates_the_base_rate_difference</code> tells you what broke
+    when it fails. <code>test_evaluate_2</code> does not.
+  </li>
+  <li>
+    <b>Put the "why" in the docstring.</b> Especially for regression tests. Six months later the
+    assertion looks arbitrary; the docstring is what stops someone deleting it.
+  </li>
+</ul>
+
+<figure class="code">
+  <figcaption><span class="grow">the shape to copy</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_the_thing_that_must_stay_true():
+    """The failure this guards: ... and why it matters commercially."""
+    c = Candidate(
+        lever="...",
+        current=RateSpec("MFN", Decimal("0.05"), measures=[...]),
+        proposed=RateSpec("MFN", Decimal("0.00"), measures=[]),
+    )
+    rec = engine.evaluate({"id": 1, "declared_value": Decimal("100.00"),
+                           "unit_count": 100, "dest_iso": "CA"}, c)
+    assert rec["saving"] == Decimal("...")
+</code></pre>
+</figure>
+
+</main>
+</body>
+</html>

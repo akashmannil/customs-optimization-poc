@@ -1,0 +1,655 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rule updates · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">How it is built</div>
+<h1>Rule updates</h1>
+<p class="lede">
+  Customs rules change several times a year. This layer lets a local language model read a notice
+  and propose the changes — without ever letting it change a rate. 1,163 lines in
+  <code>backend/app/rules_admin/</code>, arranged entirely around that one constraint.
+</p>
+
+<h2>The problem this creates</h2>
+
+<p>
+  Everything else in the system rests on the rule that a model may not produce a figure. A
+  rule-update feature threatens that directly: if a model can write to
+  <code>tariff_rates</code>, it can set a duty rate, and the first boundary becomes decorative.
+</p>
+
+<div class="callout why">
+  <span class="tag">The resolution</span>
+  The model writes only to <code>rule_changes</code> — a staging table that <b>nothing reads when
+  costing a shipment</b>. There is no foreign key from it to a rate table and no trigger that
+  applies it. A row there is data about a suggestion. Getting from there to a rate requires four
+  independent checks and a human.
+</div>
+
+<h2>The lifecycle</h2>
+
+<figure class="diagram">
+  <svg viewBox="0 0 720 330" role="img" aria-label="Full rule update lifecycle with four validation gates">
+    <defs>
+      <marker id="r1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+
+    <rect x="14" y="12" width="160" height="60" rx="10" fill="var(--surface-sunken)" stroke="var(--line)"/>
+    <text x="94" y="34" text-anchor="middle" font-size="12" font-weight="600" fill="var(--ink)">source</text>
+    <text x="94" y="51" text-anchor="middle" font-size="10" fill="var(--muted)">paste · file · URL fetch</text>
+    <text x="94" y="65" text-anchor="middle" font-size="10" fill="var(--muted)">sha256, deduped</text>
+
+    <line x1="94" y1="76" x2="94" y2="102" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#r1)"/>
+
+    <rect x="14" y="106" width="160" height="60" rx="10" fill="var(--violet-soft)" stroke="var(--violet)"/>
+    <text x="94" y="128" text-anchor="middle" font-size="12" font-weight="600" fill="var(--violet)">local model</text>
+    <text x="94" y="145" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">structured proposals,</text>
+    <text x="94" y="159" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">each quoting its source</text>
+
+    <line x1="178" y1="136" x2="212" y2="136" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#r1)"/>
+
+    <rect x="216" y="76" width="200" height="150" rx="10" fill="var(--amber-soft)" stroke="var(--amber)" stroke-width="1.5"/>
+    <text x="316" y="98" text-anchor="middle" font-size="12" font-weight="600" fill="var(--amber)">rule_changes</text>
+    <g font-size="10.5" fill="var(--ink-secondary)">
+      <text x="234" y="122">1 · schema shape</text>
+      <text x="234" y="142">2 · references exist</text>
+      <text x="234" y="162">3 · grounded in source</text>
+      <text x="234" y="182">4 · structural score</text>
+    </g>
+    <text x="316" y="208" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--amber)">status: proposed — inert</text>
+
+    <line x1="420" y1="120" x2="454" y2="120" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#r1)"/>
+
+    <rect x="458" y="92" width="150" height="56" rx="10" fill="var(--accent-soft)" stroke="var(--accent)"/>
+    <text x="533" y="115" text-anchor="middle" font-size="12" font-weight="600" fill="var(--accent)">human review</text>
+    <text x="533" y="132" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">approve · reject · correct</text>
+
+    <line x1="533" y1="152" x2="533" y2="182" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#r1)"/>
+
+    <rect x="458" y="186" width="150" height="60" rx="10" fill="var(--green-soft)" stroke="var(--green)" stroke-width="2"/>
+    <text x="533" y="208" text-anchor="middle" font-size="12" font-weight="600" fill="var(--green)">activate</text>
+    <text x="533" y="225" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">all-or-nothing,</text>
+    <text x="533" y="239" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">in one transaction</text>
+
+    <line x1="454" y1="216" x2="420" y2="216" stroke="var(--green)" stroke-width="1.4" marker-end="url(#r1)"/>
+
+    <rect x="216" y="248" width="200" height="66" rx="10" fill="var(--surface-sunken)" stroke="var(--line)" stroke-width="1.5"/>
+    <text x="316" y="270" text-anchor="middle" font-size="12" font-weight="600" fill="var(--ink)">tariff_rates</text>
+    <text x="316" y="287" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">old row CLOSED, new row</text>
+    <text x="316" y="301" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">INSERTED with a version id</text>
+
+    <path d="M 416 216 L 434 216 L 434 281 L 420 281" fill="none" stroke="var(--green)" stroke-width="1.4" marker-end="url(#r1)"/>
+    <path d="M 216 281 Q 150 281 130 250" fill="none" stroke="var(--red)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#r1)"/>
+    <text x="96" y="243" text-anchor="middle" font-size="11" font-weight="600" fill="var(--red)">rollback</text>
+    <text x="96" y="258" text-anchor="middle" font-size="9.5" fill="var(--muted)">exact restore</text>
+  </svg>
+</figure>
+
+<h2>Getting a source in</h2>
+
+<p>
+  Three routes, in descending order of how much the operator had to opt in.
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Route</th><th>Endpoint</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><b>Paste</b></td><td><code>POST /api/rules/ingest</code></td><td>Text in the body. Nothing leaves the machine.</td></tr>
+<tr><td><b>Upload</b></td><td><code>POST /api/rules/ingest/upload</code></td><td>PDF/DOCX/CSV through the same parser as product documents.</td></tr>
+<tr><td><b>URL fetch</b></td><td><code>POST /api/rules/ingest</code> with <code>url</code></td><td><b>Disabled by default.</b> The only outbound call the system can make.</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/ingest.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def fetch_url(url: str) -> str:
+    """Fetch a rule source over the network — deliberately hard to do by accident.
+
+    Refuses unless the operator has turned remote fetching on and the host is on
+    the allowlist, so a pasted URL can never quietly exfiltrate a request to an
+    arbitrary destination.
+    """
+    if not settings.allow_remote_rule_fetch:
+        raise RemoteFetchDisabled(
+            "Remote rule fetching is disabled. Set ALLOW_REMOTE_RULE_FETCH=true to "
+            "allow it, or paste/upload the instrument instead."
+        )
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise RemoteFetchDisabled(f"Unsupported URL scheme '{parsed.scheme}'.")
+    host = (parsed.hostname or "").lower()
+    allowed = settings.fetch_allowlist
+    if not any(host == a or host.endswith("." + a) for a in allowed):
+        raise RemoteFetchDisabled(
+            f"Host '{host}' is not on the rule-source allowlist "
+            f"({', '.join(allowed)}). Add it to REMOTE_RULE_FETCH_ALLOWLIST."
+        )
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why two locks rather than one</span>
+  The whole premise of running the model locally is that company data stays on the box. A URL
+  fetch is the one place that premise could quietly break — and a URL is user input, so an
+  attacker who can get a URL into the field could otherwise probe internal hosts.
+  The flag makes it a deliberate operator decision; the allowlist bounds where it can go even
+  then. <code>endswith("." + a)</code> rather than a bare <code>in</code> check is what stops
+  <code>cbsa-asfc.gc.ca.evil.com</code> from matching.
+</div>
+
+<p>Sources are hashed, so the same bulletin cannot be read twice:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/ingest.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+seen = await _existing_ingestion(conn, digest)
+if seen:
+    return {
+        "ingestion": seen, "version": None, "proposals": [],
+        "duplicate": True,
+        "message": "This exact source has already been ingested "
+                   f"(ingestion #{seen['id']}). Nothing re-read.",
+    }
+</code></pre>
+</figure>
+
+<p>
+  And a model failure must never lose the source text, so the exception is captured and the
+  ingestion row is still written:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/ingest.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+try:
+    proposals = await llm.propose_rules(
+        text, {"jurisdiction": jur, "known_items": known}, steering
+    )
+except Exception as exc:  # a model failure must not lose the source text
+    error = f"{type(exc).__name__}: {exc}"
+</code></pre>
+</figure>
+
+<h2>Gate 1 — shape</h2>
+
+<p>
+  Each target has a Pydantic schema with <code>extra="forbid"</code>. An unknown field is an error,
+  not a silently ignored key.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+class _Base(BaseModel):
+    model_config = {"extra": "forbid"}
+
+
+class TariffRatePayload(_Base):
+    jurisdiction_iso: str
+    hs_code: str
+    treatment_code: str
+    ad_valorem: Decimal = Field(ge=0, le=1)
+    specific_rate: Decimal = Field(default=Decimal("0"), ge=0)
+    specific_uom: str | None = None
+    effective_from: date | None = None
+    effective_to: date | None = None
+    notes: str | None = None
+
+    @field_validator("ad_valorem", "specific_rate", mode="before")
+    @classmethod
+    def _rate(cls, v):
+        return _as_fraction(v)
+</code></pre>
+</figure>
+
+<p>
+  <code>ge=0, le=1</code> on an ad-valorem rate means a proposal of "250%" for a tariff column is
+  rejected as malformed rather than stored and reviewed. There are seven such schemas, one per
+  target.
+</p>
+
+<h3>The unit conversion, done once</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _as_fraction(v):
+    """Accept '7.5%', '0.075', 7.5 (meaning percent) or 0.075 and land on a fraction.
+
+    Instruments state rates as percentages; the database stores fractions. Doing
+    the conversion here — once, at the boundary — is what stops a 25% surtax from
+    being stored as 2500%.
+    """
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        if m := _PERCENT.match(v):
+            return Decimal(m.group(1)) / Decimal(100)
+        ...
+    # A bare number greater than 1 can only sensibly be a percentage: no ad
+    # valorem rate in either schedule is expressed as a multiple.
+    return d / Decimal(100) if d > 1 else d
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag">Why the boundary is the right place</span>
+  Notices write "7.5%". The database stores <code>0.075</code>. If that conversion happens in
+  several places, one of them will eventually be wrong or applied twice, and a 25% surtax becomes
+  2500% or 0.25%. Converting exactly once — at the point where untrusted text becomes a validated
+  payload — makes double conversion structurally impossible. The heuristic that a bare number
+  above 1 is a percentage is safe because no ad-valorem rate in either schedule is a multiple.
+</div>
+
+<h2>Gate 2 — references</h2>
+
+<p>
+  Things the schema cannot express: does the jurisdiction exist, does the tariff item exist in
+  <em>that</em> schedule, is the treatment column real, is the ruling on file.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/registry.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+if target != "hs_code":
+    for field in ("hs_code", "from_code", "to_code"):
+        code = payload.get(field)
+        if code and jur and not await exists(
+            "SELECT 1 FROM hs_codes WHERE jurisdiction_iso = %s AND code = %s",
+            (jur, code),
+        ):
+            problems.append(
+                f"Tariff item '{code}' does not exist in the {jur} schedule. "
+                f"Propose the item first, then its rate."
+            )
+</code></pre>
+</figure>
+
+<p>
+  Note the message tells the reviewer what to do about it. A new tariff item and a rate for it are
+  two proposals, in that order — and the error says so rather than just failing.
+</p>
+
+<h2>Gate 3 — grounding</h2>
+
+<p>
+  The most important check, and the one that makes this layer defensible at all.
+</p>
+
+<div class="callout good">
+  <span class="tag">The rule</span>
+  A proposal must quote the sentence it came from, and <b>the figure must actually appear in that
+  sentence</b>. A model cannot invent a rate that is not written in the instrument it claims to be
+  reading — and if it does, the proposal is flagged and scored down rather than stored as fact.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def ground_payload(payload: dict, excerpt: str | None) -> dict:
+    """Check that every rate in the payload appears in the quoted source text.
+
+    Returns a report rather than raising: an ungrounded proposal is still worth
+    showing a reviewer, it just must not score well.
+    """
+    if not excerpt:
+        return {"checked": False, "reason": "no source excerpt quoted"}
+    haystack = re.sub(r"[\s,]", "", excerpt)
+    found, missing = [], []
+    for field in _NUMERIC_FIELDS:
+        ...
+        if any(form.replace(",", "") in haystack for form in _rate_forms(value)):
+            found.append(field)
+        else:
+            missing.append(field)
+    if not found and not missing:
+        # Nothing numeric to ground — a beneficiary withdrawal or a ruling. Say so
+        # rather than reporting it as ungrounded, which would read as a failure.
+        return {"checked": True, "grounded": None, "no_numeric_fields": True, ...}
+    return {"checked": True, "grounded_fields": found,
+            "ungrounded_fields": missing, "grounded": not missing}
+</code></pre>
+</figure>
+
+<p>
+  The check has to be tolerant about <em>how</em> a rate is written, because the payload stores a
+  fraction and the notice writes a percentage:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _rate_forms(value: Decimal) -> list[str]:
+    """The ways a fraction might legitimately be written in an instrument."""
+    pct = value * Decimal(100)
+    forms = {
+        f"{pct.normalize():f}", f"{pct:.1f}", f"{pct:.2f}",
+        f"{value.normalize():f}", f"{value:.4f}",
+    }
+    return [f for f in forms if f and f not in {"0", "0.0", "0.00"}]
+</code></pre>
+</figure>
+
+<p>
+  So <code>0.045</code> matches a sentence containing "4.5%", "4.50%", or "0.045". Whitespace and
+  commas are stripped from both sides before comparing, because a notice may write "12,500".
+</p>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> Three states, not two</summary>
+  <div class="body">
+    <p>
+      <code>grounded</code> is deliberately tri-state:
+    </p>
+    <ul>
+      <li><code>true</code> — every numeric field appears in the quote.</li>
+      <li><code>false</code> — at least one does not. <b>This is the failure the layer exists to catch.</b></li>
+      <li><code>null</code> — there was nothing numeric to check.</li>
+    </ul>
+    <p>
+      The third case is real: a beneficiary withdrawal ("Vietnam is withdrawn from the GPT") or a
+      ruling carries no rate. Reporting that as <code>false</code> would mark a perfectly good
+      proposal as suspicious, and reviewers would learn to ignore the indicator — which is worse
+      than not having it. The UI renders the three states as three different things.
+    </p>
+  </div>
+</details>
+
+<h2>Gate 4 — structural scoring</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/schemas.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def change_confidence(validation: dict) -> float:
+    """Structural confidence in a proposed rule change.
+
+    Mirrors the recommendation engine: every term is a checkable fact about the
+    proposal, never something the model asserted about itself.
+    """
+    score = 0.20
+    if validation.get("schema_ok"):        score += 0.20
+    if validation.get("references_ok"):    score += 0.20
+    if validation.get("has_effective_date"): score += 0.15
+    if validation.get("has_authority_ref"):  score += 0.10
+    grounding = validation.get("grounding") or {}
+    if grounding.get("grounded"):
+        score += 0.15
+    elif grounding.get("checked") and grounding.get("ungrounded_fields"):
+        # The model produced a figure that is not in the text it quoted.
+        score -= 0.20
+    return round(max(0.0, min(score, 0.99)), 3)
+</code></pre>
+</figure>
+
+<p>
+  Ungrounded is an active <b>penalty</b>, not just a missing bonus. A proposal that is
+  well-formed, correctly referenced, dated and cited — but whose rate is not in its own quote —
+  scores 0.65 rather than 0.85, which is a visible difference in a review queue. Fabrication is
+  treated as worse than absence.
+</p>
+
+<h2>Activation — never in place</h2>
+
+<div class="callout">
+  <span class="tag">The rule that makes history work</span>
+  Applying a change <b>closes</b> the row it replaces by setting
+  <code>effective_to = new.effective_from</code>, records what it closed, then <b>inserts</b> the
+  new row stamped with the version id. Nothing is ever overwritten.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/registry.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Close any row that overlaps the new one's start. The prior end date is
+# recorded so rollback can restore it exactly.
+await cur.execute(
+    f"SELECT id, effective_to FROM {table} "
+    f"WHERE {where} AND effective_from &lt; %(starts)s "
+    f"  AND (effective_to IS NULL OR effective_to &gt; %(starts)s)",
+    {**params, "starts": starts},
+)
+overlapping = await cur.fetchall()
+for row in overlapping:
+    await cur.execute(
+        f"UPDATE {table} SET effective_to = %s WHERE id = %s", (starts, row["id"]),
+    )
+    applied["closed"].append({
+        "id": row["id"],
+        "prior_effective_to": row["effective_to"].isoformat()
+        if row["effective_to"] else None,
+    })
+</code></pre>
+</figure>
+
+<p>Two consequences follow, and both are the point:</p>
+
+<ul>
+  <li><b>Historical figures stay reproducible.</b> The row that priced a 2025 entry is still there, with the dates that made it apply.</li>
+  <li><b>Activation is reversible.</b> Because the prior end date was recorded, rollback can restore it exactly.</li>
+</ul>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/registry.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def rollback_version(version_id: int) -> dict:
+    """Undo an activation: delete the rows this version inserted and re-open the
+    rows it closed. Possible only because closing was recorded, not destructive."""
+    ...
+    if report.get("inserted"):
+        await cur.execute(f"DELETE FROM {table} WHERE id = %s", (report["inserted"],))
+    for closed in report.get("closed", []):
+        await cur.execute(
+            f"UPDATE {table} SET effective_to = %s WHERE id = %s",
+            (closed.get("prior_effective_to"), closed["id"]),
+        )
+</code></pre>
+</figure>
+
+<h3>All or nothing</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/registry.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"""Apply a version's approved changes and mark it active.
+
+Runs in one transaction: either the whole version lands or none of it does.
+A half-applied tariff edition is worse than an unapplied one.
+"""
+</code></pre>
+</figure>
+
+<p>
+  A partly-applied edition is genuinely dangerous: some items on new rates, some on old, with
+  nothing to indicate which. An unapplied edition is merely out of date, which is a problem you
+  can see.
+</p>
+
+<h2>The offline parser</h2>
+
+<p>
+  With <code>LLM_PROVIDER=mock</code> — the default — <code>propose_rules()</code> is a real
+  sentence-level parser rather than a stub, so the whole flow can be demonstrated and tested with
+  no model installed.
+</p>
+
+<h3>The bug that shaped it</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/llm/mock.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _sentences(text: str) -> list[tuple[str, str]]:
+    """Split into (sentence, containing paragraph) after un-wrapping.
+
+    Two properties matter here:
+
+    * Instruments are wrapped at ~80 columns, which routinely puts the effective
+      date and the rate it applies to on different physical lines. Splitting on
+      newlines would separate them and produce undated proposals, so paragraphs
+      are rejoined first and only sentence punctuation ends a segment.
+
+    * Qualifiers travel in neighbouring sentences — "A remission framework is
+      available", "The surtax does not survive a preference claim" — so each
+      sentence keeps a handle on its paragraph for those flags.
+    """
+</code></pre>
+</figure>
+
+<p>The first run of the sample notice produced three proposals, all undated. The source was:</p>
+
+<div class="formula">
+1.1 Effective 2027-01-01, the Most-Favoured-Nation rate of customs duty for<br>
+tariff item 3926.90.99.90 is reduced to 4.5%.
+</div>
+
+<p>
+  Splitting on newlines put the date in one segment and the rate in another. Un-wrapping
+  paragraphs first fixed it: <b>8 proposals, 7 grounded</b>.
+</p>
+
+<h3>Conservative by construction</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/llm/mock.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"""Parse a customs instrument into rule-change proposals.
+
+Deliberately conservative: a sentence must carry a rate *and* something to
+attach it to before it becomes a proposal, and the sentence itself is
+quoted so the grounding check can verify the figure came from the text.
+"""
+</code></pre>
+</figure>
+
+<p>And the legal default is the conservative one:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/llm/mock.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Measures survive a preference claim unless the
+# instrument says otherwise, which is both the
+# legal default and the conservative one.
+"survives_preference": not any(
+    phrase in context_low for phrase in
+    ("does not survive", "does not apply where a preferential",
+     "is removed by a claim")
+),
+</code></pre>
+</figure>
+
+<h2>Steering the model</h2>
+
+<p>
+  House rules live in the database and are injected into prompts at request time — no deploy, no
+  retraining.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/guidance.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"""Admin/dev steering for the local model.
+
+What guidance deliberately cannot do: it never reaches the rules engine. It
+shapes how a document is read and how a justification is worded. Every dollar
+figure is still computed from structured data by `rules/`, so a badly-worded
+instruction can produce a bad *explanation* — never a bad number.
+"""
+</code></pre>
+</figure>
+
+<p>An example from the seed data:</p>
+
+<div class="callout">
+  <span class="tag">Guidance · scope: rule_ingest</span>
+  <b>Surtax orders are separate from the tariff schedule.</b> A surtax or SIMA finding is never a
+  change to the tariff-schedule rate. Propose it as a <code>trade_measure</code> with its own
+  authority reference and coverage prefix, and set <code>survives_preference</code> true unless
+  the instrument says otherwise.
+</div>
+
+<p>The assembled fragment is budgeted, and the truncation is explicit:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/guidance.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"""Turn guidance rows into a prompt fragment.
+
+Truncated at a fixed budget: an unbounded, ever-growing system prompt is how
+steering quietly stops working, so the cut is explicit and the lowest-priority
+entries are the ones that fall off.
+"""
+if used + len(block) > MAX_GUIDANCE_CHARS:
+    parts.append(f"- (…{len(rows) - len(parts)} further guidance entries omitted; "
+                 f"raise their priority to include them)")
+    break
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why <code>/api/guidance/preview</code> exists</span>
+  Steering you cannot read is steering you cannot debug. The endpoint returns the exact fragment
+  appended to the system prompt for a given task, including the truncation notice. Without it, the
+  failure mode is someone adding a twelfth house rule, nothing changing, and no way to discover
+  that entries nine through twelve were silently dropped.
+</div>
+
+<h2>Verified end to end</h2>
+
+<p>
+  The sample notice in <code>data/samples/</code> exercises every target type. Running it produces:
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>#</th><th>Target</th><th>What it says</th><th class="num">Confidence</th><th>Grounded</th></tr></thead>
+<tbody>
+<tr><td>1–3</td><td><code>tariff_rate</code></td><td>Three MFN/GPT rate reductions from 2027-01-01</td><td class="num">0.90</td><td>yes</td></tr>
+<tr><td>4–5</td><td><code>trade_measure</code></td><td>Two surtax orders, with SOR references</td><td class="num">0.99</td><td>yes</td></tr>
+<tr><td>6</td><td><code>trade_measure</code></td><td>A SIMA anti-dumping finding at 32%</td><td class="num">0.99</td><td>yes</td></tr>
+<tr><td>7</td><td><code>treatment_eligibility</code></td><td>Vietnam withdrawn from GPT (a <code>close</code>)</td><td class="num">0.75</td><td>n/a</td></tr>
+<tr><td>8</td><td><code>tax_rate</code></td><td>Nova Scotia HST to 13%</td><td class="num">0.90</td><td>yes</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  After approving and activating, <code>3926.90.99.90</code> on the MFN column has three rows —
+  7.5% from 2025, 6.5% from 2026, 4.5% from 2027 — and costing the same product as of each date
+  returns each rate. Rolling back removes the third row and re-opens the second. Re-activating
+  restores it exactly.
+</p>
+
+<h2>Invariants</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Rule</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>The model may only write <code>rule_changes</code></td><td>Otherwise it can set a duty rate, and the first boundary is decorative.</td></tr>
+<tr><td>Activation never updates in place</td><td>Makes past figures reproducible and rollback possible.</td></tr>
+<tr><td>Activation is all-or-nothing</td><td>A half-applied edition is worse than an unapplied one.</td></tr>
+<tr><td>Percentages become fractions once, at the boundary</td><td>Double conversion turns 25% into 2500% or 0.25%.</td></tr>
+<tr><td>A proposal with no numeric fields is <code>grounded: None</code></td><td>Reporting it as <code>false</code> would train reviewers to ignore the indicator.</td></tr>
+<tr><td>A reviewer's correction is re-validated</td><td>An edit is no more trusted than a proposal.</td></tr>
+<tr><td>Guidance never reaches the rules engine</td><td>It can produce a poor explanation, never a wrong number.</td></tr>
+<tr><td>Remote fetch is off by default and allowlisted</td><td>Local-first is the default, not a mode.</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

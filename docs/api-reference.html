@@ -1,0 +1,572 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API reference · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Surfaces</div>
+<h1>API reference</h1>
+<p class="lede">
+  49 endpoints, all under <code>/api</code>. Generated from the running OpenAPI spec, so this list
+  is what the server actually serves. Interactive docs are at
+  <a href="http://localhost:8000/docs">localhost:8000/docs</a> when the backend is up.
+</p>
+
+<div class="callout">
+  <span class="tag">Two query parameters recur everywhere</span>
+  <code>jurisdiction</code> (<code>CA</code> or <code>US</code>) and <code>as_of</code>
+  (<code>YYYY-MM-DD</code>). Both default to the configured jurisdiction and today. They are not
+  filters — they change the answer, because a tariff item means something different in each
+  schedule and rates are dated.
+</div>
+
+<h2>Meta</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr>
+  <td><span class="badge get">GET</span> <code>/api/health</code></td>
+  <td>Connectivity, provider, whether setup has run, active rule versions, pending proposals, and the jurisdictions loaded.</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">GET /api/health</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "status": "ok",
+  "llm_provider": "mock",
+  "embed_provider": "mock",
+  "embed_dim": 384,
+  "confidence_threshold": 0.7,
+  "local_first": true,
+  "allow_remote_rule_fetch": false,
+  "default_jurisdiction": "CA",
+  "default_currency": "CAD",
+  "as_of": "2026-08-12",
+  "hs_codes_embedded": 32,
+  "graph_nodes": 116,
+  "active_rule_versions": 6,
+  "pending_rule_changes": 0,
+  "setup_complete": true,
+  "jurisdictions": [{"iso": "CA", "name": "Canada", "currency": "CAD"}, ...]
+}
+</code></pre>
+</figure>
+
+<p>
+  <code>local_first</code> is the one to watch in a deployment: it is <code>false</code> when the
+  Anthropic provider is active, which means document and rule text is leaving the machine. The
+  header chip in the UI reflects it.
+</p>
+
+<h2>Ingest</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr>
+  <td><span class="badge post">POST</span> <code>/api/upload</code></td>
+  <td><code>optimize</code> (default true), multipart <code>file</code></td>
+  <td>Parse → extract → classify → optimize. Returns the product, what was extracted, <b>what was assumed</b>, and any recommendations.</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">POST /api/upload — response</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "document_id": 1,
+  "product": { "id": 8, "sku": "MON-32-4K-V2", "current_hs_code": "8528.72.00.00", ... },
+  "extracted_fields": { "declared_value": 245.0, "unit_count": 400, ... },
+  "notes": [
+    "The document states tariff item '8528.72.64', which does not exist in the CA
+     schedule (it may be another country's, or an 8-digit form). Classified by
+     description instead — confirm before relying on it."
+  ],
+  "recommendations": [ ... ]
+}
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag"><code>notes</code> is the interesting field</span>
+  Ingestion makes decisions on the operator's behalf — rejecting a stated tariff item that does
+  not exist in the destination schedule, assuming an importing country when the document is
+  silent, classifying from the description alone. Each is correct and each changes every rate
+  below it, so they are returned rather than hidden.
+</div>
+
+<h2>Products</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/products</code></td><td><code>as_of</code>, <code>jurisdiction</code></td><td>The book, with each line's current rate <em>on the date given</em>.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/products</code></td><td>body</td><td>Create a line by hand, then optimize it.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/products/{id}</code></td><td><code>as_of</code></td><td>One line plus its live recommendations.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/products/{id}/optimize</code></td><td><code>as_of</code></td><td>Re-run the optimizer. Supersedes the previous set; generates LLM rationales.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/products/{id}/recommendations</code></td><td>—</td><td>Live recommendations only.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout warn">
+  <span class="tag">The rate is not a column</span>
+  <code>current_duty_rate</code> in the response comes from a <code>LATERAL</code> join against
+  <code>tariff_rates</code> for the line's claimed treatment column on the requested date. Change
+  <code>as_of</code> and the same product returns a different rate. There is no stored rate to go
+  stale.
+</div>
+
+<h2>Workbench</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge post">POST</span> <code>/api/products/{id}/whatif</code></td><td><b>Stateless.</b> Recompute every option under constraint overrides. No writes, no model calls — safe per keystroke.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/products/{id}/finalize</code></td><td>Lock in a chosen option. Re-derives everything server-side and writes a plan.</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">POST /api/products/1/whatif — request</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "overrides": {
+    "declared_value": 300.0,
+    "sell_price": 449.0,
+    "freight_per_unit": 8.5,
+    "unit_count": 500,
+    "origin_iso": "CN",
+    "province_code": "ON",
+    "reexport_share": 0.4,
+    "deferral_days": 90
+  },
+  "customer_share": 0.5,
+  "levers": null,
+  "as_of": "2026-08-12"
+}
+</code></pre>
+</figure>
+
+<p>
+  The <code>overrides</code> block has two kinds of field. The first group replaces stored product
+  values. The second — <code>reexport_share</code> and <code>deferral_days</code> — asserts facts
+  about the transaction that the relief programmes need, and is <b>never persisted</b>. Both
+  default to zero, so those levers stay silent until someone states the fact.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">POST /api/products/1/whatif — response (abridged)</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "product": { ... },
+  "jurisdiction": { "iso": "CA", "authority": "CBSA", "currency": "CAD" },
+  "currency": "CAD",
+  "scenario": { "overrides": {...}, "assertions": {...}, "as_of": "2026-08-12" },
+  "coverage": { "unpriced_items": [], "fell_back_to_default_treatment": false },
+  "baseline": {
+    "hs_code": "8528.72.00.00",
+    "treatment": "MFN",
+    "rule_version": "CBSA-2026-01-01",
+    "duty": 18750.0,
+    "duty_breakdown": {
+      "value_for_duty": 150000.0,
+      "ad_valorem": 0.05,
+      "schedule_duty": 7500.0,
+      "measures_duty": 11250.0,
+      "total_duty": 18750.0,
+      "effective_rate": 0.125,
+      "charges": [{
+        "kind": "surtax",
+        "name": "Surtax Order — Chinese television apparatus (illustrative)",
+        "authority_ref": "SOR/2024-TV-illustrative",
+        "ad_valorem": 0.075,
+        "amount": 11250.0,
+        "survives_preference": true,
+        "rule_version": "CBSA-SURTAX-2024-10-01"
+      }]
+    },
+    "taxes": { "total": 21937.5, "recoverable": 21937.5, "non_recoverable": 0.0, "charges": [...] },
+    "landed": 173000.0, "revenue": 224500.0, "margin": 51500.0,
+    "margin_pct": 0.2294, "tax_float": 21937.5
+  },
+  "options": [{
+    "lever": "hs_reclassification",
+    "from_hs": "8528.72.00.00", "to_hs": "8528.52.00.00",
+    "current_duty": 18750.0, "proposed_duty": 0.0, "saving": 18750.0,
+    "customer_benefit": 9375.0, "company_benefit": 9375.0,
+    "unit_price_after": 430.25, "margin_after": 60875.0,
+    "tax_float_after": 19500.0, "tax_float_delta": -2437.5,
+    "confidence": 0.83, "status": "auto_approved",
+    "provenance": [ ... ], "graph_path": [ ... ]
+  }]
+}
+</code></pre>
+</figure>
+
+<h3>Reading <code>coverage</code></h3>
+
+<p>
+  When costing against a historical date, some options may not be priceable because no rate row
+  exists then. That is usually a gap in loaded history rather than a real absence, so it is
+  reported rather than silently dropping the option. A historical view must not quietly lose
+  options.
+</p>
+
+<h3><code>finalize</code> trusts nothing from the client</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">POST /api/products/1/finalize</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "overrides": { ... },
+  "customer_share": 0.4,
+  "lever": "hs_reclassification",
+  "to_hs": "8528.52.00.00",
+  "to_treatment": null,
+  "as_of": null
+}
+</code></pre>
+</figure>
+
+<p>
+  The client sends <em>which</em> option it chose, never the figures. Finalize re-runs the whole
+  what-if server-side, finds the matching option, and writes the plan from its own numbers. It
+  also persists a reclassification or treatment claim onto the product, because those change what
+  the good is going forward — while a programme lever describes one transaction and does not.
+</p>
+
+<h2>Recommendations and review</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/recommendations</code></td><td><code>status</code></td><td>The review queue. Excludes <code>superseded</code> unless asked for explicitly.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/recommendations/{id}/decision</code></td><td>body</td><td>Broker approve / reject / modify. Writes a <code>corrections</code> row.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/corrections/export</code></td><td>—</td><td>Every decision as JSONL — the labelled set for a future fine-tune.</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">GET /api/corrections/export — one line</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{"description": "Hot-rolled carbon steel plate, 12 mm thickness, mill-certified",
+ "materials": "hot-rolled carbon steel", "origin_iso": "CN", "declared_value": 940.0,
+ "lever": "hs_reclassification",
+ "proposed": {"from_hs": "7208.51.00.10", "to_hs": "7208.52.00.00", "confidence": 0.697},
+ "decision": "approve", "decided_hs": "7208.52.00.00",
+ "notes": "Mill certificate confirms 12mm thickness.",
+ "decided_at": "2026-08-12T14:07:52+00:00"}
+</code></pre>
+</figure>
+
+<h2>Reports</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/dashboard</code></td><td><code>as_of</code>, <code>currency</code></td><td>Portfolio totals <b>per currency</b>, by department, by lever, by status, by jurisdiction, plus the active rule versions.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/reports/product/{id}</code></td><td><code>as_of</code></td><td>One line with all its rate columns, the measures on it, and the treatments its origin qualifies for.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout warn">
+  <span class="tag">There is no single "total"</span>
+  The dashboard returns <code>by_currency</code> — a block per currency — and a
+  <code>currencies</code> list. CAD and USD are never added together. A mixed total would be a
+  number that means nothing, and the endpoint refuses to produce one.
+</div>
+
+<h2>Plans</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/plans</code></td><td>Every finalized plan.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/plans/{id}/export</code></td><td>XLSX audit report — eight sections.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/plans/{id}/export.json</code></td><td>The same, as JSON.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>The XLSX sections, in order:</p>
+
+<ol>
+  <li><b>Product</b> — SKU, description, materials, route, quantities.</li>
+  <li><b>Scenario</b> — the overrides applied and the facts asserted.</li>
+  <li><b>Lever &amp; duty math</b> — classification and treatment before/after, duty, saving, confidence.</li>
+  <li><b>Recoverable tax</b> — the GST/HST float before and after, with a note that it is working capital and not margin.</li>
+  <li><b>Benefit split</b> — customer price cut, company margin uplift, revenue and margin.</li>
+  <li><b>Sources &amp; rule versions</b> — every rate row, measure and ruling behind the figures, each with its version and effective date.</li>
+  <li><b>Audit trail</b> — citation, ruling text, graph path.</li>
+  <li><b>Disclaimer</b> — that the data is illustrative and broker review is required.</li>
+</ol>
+
+<h2>Reference data</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/jurisdictions</code></td><td>—</td><td>Schedules this engine can cost, with authority and currency.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/levers</code></td><td><code>jurisdiction</code></td><td>The closed catalog, each flagged <code>available</code> for the jurisdiction given.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/treatments</code></td><td><code>jurisdiction</code>, <code>origin</code>, <code>as_of</code></td><td>Rate columns, flagged with whether an origin qualifies on that date.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/tariff-items</code></td><td><code>jurisdiction</code>, <code>as_of</code>, <code>search</code>, <code>limit</code></td><td>The schedule, each item with all its rate columns in force.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/measures</code></td><td><code>jurisdiction</code>, <code>as_of</code></td><td>Surtax orders, SIMA findings and Section 301 actions in force.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/taxes</code></td><td><code>jurisdiction</code>, <code>as_of</code></td><td>Tax rates plus the release regions available.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/programs</code></td><td><code>jurisdiction</code>, <code>as_of</code></td><td>Relief and deferral programmes.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/rulings</code></td><td><code>jurisdiction</code></td><td>Rulings and tribunal decisions.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/countries</code></td><td>—</td><td>ISO lookup.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/departments</code></td><td>—</td><td>Internal product groups.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Knowledge graph</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/graph</code></td><td><code>limit</code>, <code>jurisdiction</code></td><td>Nodes and edges for the explorer.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/graph/options</code></td><td><code>as_of</code>, <code>jurisdiction</code></td><td>Every line's live options, keyed the same way the nodes are — so the explorer can toggle locally.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/graph/impact</code></td><td>body</td><td>Cost a set of toggled selections together, through the same rules engine.</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">POST /api/graph/impact</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "customer_share": 0.4,
+  "as_of": null,
+  "selections": [
+    {"product_id": 3, "lever": "hs_reclassification",
+     "to_hs": "3924.10.00.90", "to_treatment": "MFN"},
+    {"product_id": 5, "lever": "hs_reclassification",
+     "to_hs": "7208.52.00.00", "to_treatment": "MFN"}
+  ]
+}
+</code></pre>
+</figure>
+
+<figure class="code">
+  <figcaption><span class="grow">response</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "currency": "CAD",
+  "mixed_currency": false,
+  "lines": [ ... ],
+  "totals": {
+    "duty_before": 223088.0, "duty_after": 61100.0, "saving": 161988.0,
+    "customer_benefit": 64795.2, "company_benefit": 97192.8,
+    "margin_before": -104465.6, "margin_after": -7272.8,
+    "tax_float_before": ..., "tax_float_after": ...
+  }
+}
+</code></pre>
+</figure>
+
+<p>
+  At most one option per product is honoured — a line can only take one lever, and counting two
+  would double a saving that can only be realised once. If the selection spans currencies,
+  <code>mixed_currency</code> is true and the totals are not summed.
+</p>
+
+<h2>Rules console</h2>
+
+<h3>Capabilities</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/config</code></td><td>What this deployment lets the rule layer do — surfaced so the UI can explain <em>why</em> a control is unavailable rather than just disabling it.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>Versions</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/versions</code></td><td><code>status</code>, <code>jurisdiction</code></td><td>All versions with proposal counts by status.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/versions</code></td><td>body</td><td>Create a draft by hand.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/versions/{id}</code></td><td>—</td><td>One version with all its changes.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/versions/{id}/changes</code></td><td>body</td><td>Add a change by hand — same validation path as a model-proposed one.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/versions/{id}/activate</code></td><td>body</td><td>Write approved changes into the rate tables. All-or-nothing.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/versions/{id}/rollback</code></td><td>—</td><td>Undo an activation exactly.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/changes/{id}/review</code></td><td>body</td><td>Approve or reject. A corrected payload is re-validated.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/timeline</code></td><td><code>jurisdiction</code></td><td>What changed, when, and what it touched.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/diff</code></td><td><code>jurisdiction</code>*, <code>left</code>*, <code>right</code>*</td><td>What a costing on <code>right</code> sees that one on <code>left</code> did not.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout">
+  <span class="tag">An admin-authored rule is not more trusted</span>
+  <code>POST /versions/{id}/changes</code> goes through exactly the same schema validation,
+  reference checks, grounding and approval as a model-proposed change. It is differently sourced,
+  not differently trusted.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">GET /api/rules/diff?jurisdiction=CA&amp;left=2026-08-12&amp;right=2027-06-01</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "jurisdiction": "CA", "from": "2026-08-12", "to": "2027-06-01",
+  "rates": {
+    "changed": [
+      {"hs_code": "3926.90.99.90", "treatment_code": "MFN",
+       "from_ad_valorem": 0.065, "to_ad_valorem": 0.045}
+    ],
+    "added": [], "removed": []
+  },
+  "measures": {
+    "added": [{"kind": "sima_ad", "origin_iso": "CN", "hs_prefix": "7601.10",
+               "ad_valorem": 0.32, "authority_ref": "CITT NQ-2026-ILL"}],
+    "removed": []
+  }
+}
+</code></pre>
+</figure>
+
+<p>
+  This answers the question a broker actually asks when an edition lands: not "what did the notice
+  say", but "which of my lines moves".
+</p>
+
+<h3>Ingestion</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/ingest</code></td><td>Read pasted text, or fetch a URL if enabled.</td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/rules/ingest/upload</code></td><td>Read an uploaded file.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/ingestions</code></td><td>Ingestion history.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/rules/ingestions/{id}</code></td><td>One ingestion with its proposals.</td></tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">POST /api/rules/ingest — response</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "ingestion": { "id": 1, "checksum": "4836a6…", "llm_provider": "mock" },
+  "version": { "id": 8, "label": "CA-INGEST-2026-08-12-4836a6", "status": "draft" },
+  "proposals": [ ... ],
+  "duplicate": false,
+  "summary": { "proposed": 8, "grounded": 7, "needs_attention": 1 },
+  "message": "Read 8 proposed change(s) into draft version CA-INGEST-2026-08-12-4836a6.
+              Nothing is in force until each is approved and the version is activated."
+}
+</code></pre>
+</figure>
+
+<p>
+  A <code>403</code> means remote fetching is disabled; the detail explains how to enable it and
+  what the allowlist is. A <code>409</code> on activate means there is nothing approved to apply.
+</p>
+
+<h3>Model guidance</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Parameters</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><span class="badge get">GET</span> <code>/api/guidance</code></td><td><code>scope</code>, <code>jurisdiction</code>, <code>active_only</code></td><td>House rules currently stored.</td></tr>
+<tr><td><span class="badge get">GET</span> <code>/api/guidance/preview</code></td><td><code>scope</code>, <code>jurisdiction</code></td><td><b>The exact fragment appended to the system prompt.</b></td></tr>
+<tr><td><span class="badge post">POST</span> <code>/api/guidance</code></td><td>body</td><td>Add a house rule.</td></tr>
+<tr><td><span class="badge patch">PATCH</span> <code>/api/guidance/{id}</code></td><td>body</td><td>Edit, or toggle <code>active</code>.</td></tr>
+<tr><td><span class="badge delete">DELETE</span> <code>/api/guidance/{id}</code></td><td>—</td><td>Remove.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  Scopes are <code>extraction</code>, <code>explain</code>, <code>rule_ingest</code> and
+  <code>classification</code>. Guidance shapes how documents are read and how justifications are
+  worded — it never reaches the rules engine, so it can produce a poor explanation but never a
+  wrong number.
+</p>
+
+<h2>Error shape</h2>
+
+<p>
+  FastAPI's standard <code>{"detail": "..."}</code>. The client surfaces <code>detail</code>
+  rather than a bare status code, because these messages are written to be actionable:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/api.ts</span><span class="lang">ts</span></figcaption>
+<pre><code class="lang-ts">
+/** FastAPI reports failures as {detail}; surface that instead of a bare status. */
+async function detail(r: Response): Promise&lt;string&gt; {
+  const text = await r.text();
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed?.detail === "string") return parsed.detail;
+  } catch {
+    /* not JSON — fall through */
+  }
+  return `${r.status} ${text.slice(0, 300)}`;
+}
+</code></pre>
+</figure>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Status</th><th>Means</th></tr></thead>
+<tbody>
+<tr><td><code>400</code></td><td>Empty source, missing text and URL, a decision that is not approve/reject/modify.</td></tr>
+<tr><td><code>403</code></td><td>Remote rule fetching is disabled, or the host is not on the allowlist.</td></tr>
+<tr><td><code>404</code></td><td>Not found — or, on finalize, the chosen option is not available under this scenario.</td></tr>
+<tr><td><code>409</code></td><td>Nothing approved to activate; the version is already active; the change was already applied.</td></tr>
+<tr><td><code>413</code></td><td>Upload over 20 MB.</td></tr>
+<tr><td><code>422</code></td><td>Pydantic validation — the body does not match the model.</td></tr>
+<tr><td><code>502</code></td><td>A URL fetch was permitted but failed.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Conventions</h2>
+
+<ul>
+  <li><b>Money is a string in JSON.</b> Postgres <code>NUMERIC</code> serialises as a JSON number via FastAPI's encoder, and the frontend passes values through <code>Number()</code> at the formatting boundary only. Nothing arithmetical happens client-side.</li>
+  <li><b>Dates are <code>YYYY-MM-DD</code>.</b> No times; rules change on days.</li>
+  <li><b>Rates are fractions.</b> <code>0.065</code>, not <code>6.5</code>. The conversion happens once, at the rule-proposal boundary.</li>
+  <li><b>No authentication.</b> This is a localhost POC. Adding auth means adding it to every router — there is no middleware hook doing it implicitly today.</li>
+</ul>
+
+</main>
+</body>
+</html>

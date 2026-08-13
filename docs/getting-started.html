@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting started · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Start here</div>
+<h1>Getting started</h1>
+<p class="lede">
+  Three processes: a Postgres container, a Python backend, a Vite dev server. About ten minutes,
+  most of it waiting for Docker to build the database image.
+</p>
+
+<h2>What you need</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Requirement</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><b>Docker Desktop</b></td><td>Postgres with pgvector and Apache AGE. Both are painful to install natively on Windows.</td></tr>
+<tr><td><b>Python 3.12+</b></td><td>The backend. A virtualenv at <code>backend/.venv</code> is assumed.</td></tr>
+<tr><td><b>Node 18+</b></td><td>The frontend.</td></tr>
+<tr><td><b>An LLM</b></td><td><b>Not required.</b> The default provider is <code>mock</code>, which runs the entire pipeline — including rule ingestion — with no model installed.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Install and run</h2>
+
+<ol class="steps">
+<li>
+  <strong>Start the database</strong>
+  <p>
+    The first run builds an image that compiles pgvector and Apache AGE from source. Expect
+    several minutes. Later runs are instant.
+  </p>
+  <figure class="code">
+    <figcaption><span class="grow">repo root</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+docker compose up -d --build
+</code></pre>
+  </figure>
+  <p>
+    The container listens on host port <b>15432</b>, not 5432. That is not an aesthetic choice —
+    see <a href="gotchas.html">Gotchas</a>.
+  </p>
+</li>
+
+<li>
+  <strong>Create the environment file</strong>
+  <p>Copy the example. The defaults are already local-first; nothing needs editing to start.</p>
+  <figure class="code">
+    <figcaption><span class="grow">repo root</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+Copy-Item .env.example .env
+</code></pre>
+  </figure>
+</li>
+
+<li>
+  <strong>Install backend dependencies</strong>
+  <figure class="code">
+    <figcaption><span class="grow">backend/</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+python -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt
+</code></pre>
+  </figure>
+</li>
+
+<li>
+  <strong>Run setup</strong>
+  <p>
+    Idempotent, and safe to re-run at any time. It computes embeddings for every tariff item,
+    ruling and product; rebuilds the knowledge graph from the relational tables; and pre-computes
+    recommendations for the seeded book.
+  </p>
+  <figure class="code">
+    <figcaption><span class="grow">backend/</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+.\.venv\Scripts\python -m app.scripts.setup
+</code></pre>
+  </figure>
+  <figure class="code">
+    <figcaption><span class="grow">expected output</span><span class="lang">text</span></figcaption>
+<pre><code>
+Setup (rules as of 2026-08-12): embedding reference data...
+  embedded 32 tariff items, 8 rulings, 7 products
+Setup: building knowledge graph...
+  graph: 2 jurisdictions, 32 tariff items, 15 treatments, 94 rate edges,
+         9 measures, 7 products, 9 alt-classifications
+Setup: pre-computing recommendations...
+  generated 11 recommendations across 7 products
+Setup complete.
+</code></pre>
+  </figure>
+</li>
+
+<li>
+  <strong>Start the backend</strong>
+  <figure class="code">
+    <figcaption><span class="grow">backend/</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+.\.venv\Scripts\python run.py
+</code></pre>
+  </figure>
+  <div class="callout danger">
+    <span class="tag">Do not use uvicorn directly</span>
+    <code>python -m uvicorn</code> and <code>--reload</code> will fail with
+    <code>PoolTimeout</code> on Windows. psycopg's async driver needs a
+    <code>SelectorEventLoop</code>, and <code>run.py</code> exists solely to create one before
+    starting the server. This is not a stylistic preference.
+  </div>
+</li>
+
+<li>
+  <strong>Start the frontend</strong>
+  <figure class="code">
+    <figcaption><span class="grow">frontend/</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+npm install
+npm run dev
+</code></pre>
+  </figure>
+  <p>Open <a href="http://localhost:5173">http://localhost:5173</a>. The dev server proxies <code>/api</code> to port 8000.</p>
+</li>
+</ol>
+
+<h2>Check it worked</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">GET /api/health</span><span class="lang">json</span></figcaption>
+<pre><code class="lang-json">
+{
+  "status": "ok",
+  "llm_provider": "mock",
+  "local_first": true,
+  "setup_complete": true,
+  "hs_codes_embedded": 32,
+  "graph_nodes": 116,
+  "active_rule_versions": 6,
+  "pending_rule_changes": 0,
+  "jurisdictions": [{"iso": "CA", ...}, {"iso": "US", ...}]
+}
+</code></pre>
+</figure>
+
+<p>
+  <code>setup_complete: false</code> means step 4 has not run. <code>local_first: false</code>
+  means you have switched to the Anthropic provider and document text is leaving the machine.
+</p>
+
+<h2>A five-minute tour</h2>
+
+<p>
+  Do these in order. Each one demonstrates a distinct capability, and together they cover most of
+  what the system does.
+</p>
+
+<ol class="steps">
+<li>
+  <strong>Cost dashboard</strong>
+  <p>
+    Duty, margin and recoverable tax float, reported <b>per currency</b>. CAD and USD are never
+    added together — a mixed total would be a number that means nothing.
+  </p>
+</li>
+<li>
+  <strong>Change "as of" in the header to 2025-06-01</strong>
+  <p>
+    Every figure on every screen re-costs against the 2025 tariff edition. A banner appears
+    explaining that you are looking at historical rates. Nothing else about the app changes,
+    because the date is just a parameter.
+  </p>
+</li>
+<li>
+  <strong>Upload <code>data/samples/monitor_invoice.csv</code></strong>
+  <p>
+    The page reports what it extracted, what it assumed, and that reclassifying escapes
+    <b>CA$12,250</b>. It deliberately does <em>not</em> jump you to the next screen — the
+    assumptions are worth reading first.
+  </p>
+</li>
+<li>
+  <strong>Open the Optimizer on the steel line, and set "Re-exported share" to 40%</strong>
+  <p>
+    Watch the relief programmes appear. They are silent until you assert the fact they depend on,
+    because a programme lever with no facts behind it is a made-up saving. Note that all of them
+    are gated to <b>needs review</b> however high their confidence.
+  </p>
+</li>
+<li>
+  <strong>Knowledge graph → click the <code>8528.52.00.00</code> node</strong>
+  <p>
+    Every product line that could move onto that item is applied at once, and the panel re-costs
+    the whole book through the same engine that costs one line. Node size is the money on offer.
+  </p>
+</li>
+<li>
+  <strong>Rules → Ingest → paste <code>data/samples/cbsa_customs_notice_illustrative.txt</code></strong>
+  <p>
+    The local model reads it into <b>8 dated proposals, 7 of them grounded</b> in the source text.
+    Approve them, activate the version, then set "as of" to 2027 and watch the plastics rate drop
+    from 6.5% to 4.5%. Then roll it back.
+  </p>
+</li>
+</ol>
+
+<h2>Configuration</h2>
+
+<p>All settings live in <code>.env</code> at the repo root and are read by <code>backend/app/config.py</code>.</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Variable</th><th>Default</th><th>What it controls</th></tr></thead>
+<tbody>
+<tr><td><code>LLM_PROVIDER</code></td><td><code>mock</code></td><td><code>mock</code> and <code>ollama</code> keep everything on the machine. <code>anthropic</code> does not.</td></tr>
+<tr><td><code>EMBED_PROVIDER</code></td><td><code>mock</code></td><td>Deterministic hashed embeddings, or Ollama.</td></tr>
+<tr><td><code>EMBED_DIM</code></td><td><code>384</code></td><td>Must match the <code>VECTOR(384)</code> columns in the schema.</td></tr>
+<tr><td><code>DEFAULT_JURISDICTION</code></td><td><code>CA</code></td><td>Which tariff applies when a document does not say. Decides every rate downstream.</td></tr>
+<tr><td><code>DEFAULT_PROVINCE</code></td><td><code>ON</code></td><td>Which GST/HST rows apply.</td></tr>
+<tr><td><code>CONFIDENCE_THRESHOLD</code></td><td><code>0.70</code></td><td>Below this, a recommendation routes to a human.</td></tr>
+<tr><td><code>SEMANTIC_MIN_SIMILARITY</code></td><td><code>0.30</code></td><td>Floor for surfacing a vector-only candidate at all.</td></tr>
+<tr><td><code>COST_OF_CAPITAL</code></td><td><code>0.08</code></td><td>Values duty <em>deferral</em>, which is financing rather than saving.</td></tr>
+<tr><td><code>ALLOW_REMOTE_RULE_FETCH</code></td><td><code>false</code></td><td>The only outbound network call the system can make. Off by default.</td></tr>
+<tr><td><code>REMOTE_RULE_FETCH_ALLOWLIST</code></td><td>CBSA / USITC hosts</td><td>Where a fetch may go, if enabled.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Switching to a real local model</h2>
+
+<p>
+  The <code>mock</code> provider is deterministic and complete, which makes it excellent for
+  development and demos, but it is not doing any language modelling. To run genuine local
+  inference:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">terminal</span><span class="lang">bash</span></figcaption>
+<pre><code class="lang-bash">
+ollama serve
+ollama pull qwen2.5:7b-instruct
+ollama pull nomic-embed-text
+</code></pre>
+</figure>
+
+<figure class="code">
+  <figcaption><span class="grow">.env</span><span class="lang">bash</span></figcaption>
+<pre><code class="lang-bash">
+LLM_PROVIDER=ollama
+EMBED_PROVIDER=ollama
+</code></pre>
+</figure>
+
+<div class="callout warn">
+  <span class="tag">Changing the embedding provider means rebuilding</span>
+  Embeddings from a different model are not comparable to existing ones. After switching,
+  re-run <code>app.scripts.setup</code> to re-embed everything. If the new model's native
+  dimension is not 384 you must also change <code>EMBED_DIM</code> <em>and</em> the
+  <code>VECTOR(384)</code> columns in <code>db/init/02_schema.sql</code>, then rebuild the
+  database volume.
+</div>
+
+<h2>Common problems</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Symptom</th><th>Cause and fix</th></tr></thead>
+<tbody>
+<tr>
+  <td>Database will not start</td>
+  <td>Windows reserves port ranges that often cover 5400–6500 after a reboot. Check
+      <code>netsh interface ipv4 show excludedportrange protocol=tcp</code>. Port 15432 was
+      chosen to sit above that range.</td>
+</tr>
+<tr>
+  <td><code>PoolTimeout</code> on every request</td>
+  <td>The backend was started with <code>uvicorn</code> instead of <code>run.py</code>.</td>
+</tr>
+<tr>
+  <td>Code changes appear to do nothing</td>
+  <td>A second <code>run.py</code> silently fails to bind and the stale process keeps serving.
+      Kill by command line — the snippet is in <a href="gotchas.html">Gotchas</a>.</td>
+</tr>
+<tr>
+  <td>UI says "setup not run"</td>
+  <td>Step 4 has not been run, or the volume was recreated since.</td>
+</tr>
+<tr>
+  <td>Schema edits have no effect</td>
+  <td><code>db/init/*.sql</code> is baked into the image and only runs on an empty volume.
+      <code>docker compose down -v &amp;&amp; docker compose up -d --build</code>, then re-run setup.
+      This destroys data.</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<h2>Everyday commands</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">reference</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+# Unit tests — no database needed, ~1 second
+cd backend; .\.venv\Scripts\python -m pytest -q
+
+# Typecheck and production build of the frontend
+cd frontend; npm run build
+
+# Re-cost the whole book against an older rule edition
+cd backend; .\.venv\Scripts\python -m app.scripts.setup --as-of 2025-06-01
+
+# Rebuild the database from scratch (DESTROYS DATA)
+docker compose down -v; docker compose up -d --build
+
+# Kill a stale backend before restarting
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*run.py*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+</code></pre>
+</figure>
+
+</main>
+</body>
+</html>

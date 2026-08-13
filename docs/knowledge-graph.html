@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Knowledge graph · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">How it is built</div>
+<h1>Knowledge graph</h1>
+<p class="lede">
+  A property graph inside Postgres, via Apache AGE. It is not a visualisation feature — it is the
+  half of retrieval that decides whether a candidate is <em>defensible</em> rather than merely
+  <em>similar</em>, and it is worth 0.30 of every reclassification's confidence score.
+</p>
+
+<h2>Why a graph at all?</h2>
+
+<p>
+  Vector search is good at one thing and bad at another. Given a monitor description, pgvector
+  will happily return the ten most semantically similar tariff items. Some of them will be
+  cheaper. None of that tells you whether moving to one is <b>legally defensible</b>.
+</p>
+
+<div class="callout">
+  <span class="tag">The split</span>
+  <b>pgvector proposes; the graph confirms.</b> Similarity finds candidates worth looking at. A
+  documented relationship — an alternative-classification edge backed by a ruling, or an agreement
+  that both covers the item and includes the origin country — is what turns a lead into a
+  recommendation a broker can sign.
+</div>
+
+<figure class="diagram">
+  <svg viewBox="0 0 700 210" role="img" aria-label="Hybrid retrieval: vector proposes, graph confirms">
+    <defs>
+      <marker id="g1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+    <rect x="8" y="72" width="120" height="56" rx="10" fill="var(--surface-sunken)" stroke="var(--line)"/>
+    <text x="68" y="96" text-anchor="middle" font-size="12" font-weight="600" fill="var(--ink)">product text</text>
+    <text x="68" y="113" text-anchor="middle" font-size="10" fill="var(--muted)">embedded</text>
+
+    <line x1="132" y1="100" x2="168" y2="100" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#g1)"/>
+
+    <rect x="172" y="72" width="140" height="56" rx="10" fill="var(--accent-soft)" stroke="var(--accent)"/>
+    <text x="242" y="96" text-anchor="middle" font-size="12" font-weight="600" fill="var(--accent)">pgvector</text>
+    <text x="242" y="113" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">top-k similar items</text>
+
+    <line x1="316" y1="100" x2="352" y2="100" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#g1)"/>
+
+    <rect x="356" y="72" width="140" height="56" rx="10" fill="var(--violet-soft)" stroke="var(--violet)"/>
+    <text x="426" y="96" text-anchor="middle" font-size="12" font-weight="600" fill="var(--violet)">Apache AGE</text>
+    <text x="426" y="113" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">does an edge exist?</text>
+
+    <path d="M 500 88 L 552 60" fill="none" stroke="var(--green)" stroke-width="1.4" marker-end="url(#g1)"/>
+    <path d="M 500 112 L 552 142" fill="none" stroke="var(--amber)" stroke-width="1.4" marker-end="url(#g1)"/>
+
+    <rect x="556" y="30" width="136" height="52" rx="10" fill="var(--green-soft)" stroke="var(--green)"/>
+    <text x="624" y="52" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--green)">graph_confirmed</text>
+    <text x="624" y="69" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">+0.30 confidence</text>
+
+    <rect x="556" y="120" width="136" height="52" rx="10" fill="var(--amber-soft)" stroke="var(--amber)"/>
+    <text x="624" y="142" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--amber)">SEMANTIC_MATCH</text>
+    <text x="624" y="159" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">never auto-approves</text>
+  </svg>
+  <figcaption>
+    A vector-only match is surfaced, labelled honestly, and scored below the auto-approve
+    threshold. It is a lead for a broker, not an answer.
+  </figcaption>
+</figure>
+
+<h2>What is in the graph</h2>
+
+<p>
+  116 nodes and 323 edges on the seed data, across 11 node labels and 15 edge types. All of it is
+  a <b>projection</b> of the relational tables, rebuilt from scratch by
+  <code>app.scripts.setup</code>, so the two can never drift apart.
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Node</th><th class="num">Count</th><th>Key properties</th></tr></thead>
+<tbody>
+<tr><td><code>HSCode</code></td><td class="num">32</td><td><code>jur</code>, <code>code</code>, description, chapter</td></tr>
+<tr><td><code>Country</code></td><td class="num">18</td><td><code>iso</code>, name</td></tr>
+<tr><td><code>Treatment</code></td><td class="num">15</td><td><code>jur</code>, <code>code</code>, treatment_no</td></tr>
+<tr><td><code>TradeAgreement</code></td><td class="num">10</td><td><code>id</code>, name</td></tr>
+<tr><td><code>Measure</code></td><td class="num">9</td><td>kind, ref, rate, prefix</td></tr>
+<tr><td><code>Ruling</code></td><td class="num">8</td><td><code>id</code>, citation, kind</td></tr>
+<tr><td><code>Product</code></td><td class="num">7</td><td><code>id</code>, sku, jur</td></tr>
+<tr><td><code>Program</code></td><td class="num">7</td><td><code>id</code>, lever, name</td></tr>
+<tr><td><code>Department</code>, <code>Shipment</code>, <code>Jurisdiction</code></td><td class="num">4 / 4 / 2</td><td>—</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Edge</th><th class="num">Count</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>RATE_FOR</code></td><td class="num">94</td><td>Treatment → HSCode. A column is priced for this item.</td></tr>
+<tr><td><code>IN_SCHEDULE</code></td><td class="num">56</td><td>Item / treatment / measure → Jurisdiction.</td></tr>
+<tr><td><code>OPEN_TO</code></td><td class="num">54</td><td>Treatment → Country. Who may claim it.</td></tr>
+<tr><td><code>INCLUDES</code></td><td class="num">29</td><td>TradeAgreement → Country.</td></tr>
+<tr><td><code>APPLIES_TO</code></td><td class="num">11</td><td>Measure → HSCode. Prefix expanded to the items it reaches.</td></tr>
+<tr><td><code>UNDER</code></td><td class="num">11</td><td>Treatment → TradeAgreement.</td></tr>
+<tr><td><code>ALT_CLASSIFICATION</code></td><td class="num">9</td><td><b>HSCode → HSCode. The defensible alternative.</b></td></tr>
+<tr><td><code>TARGETS</code></td><td class="num">9</td><td>Measure → Country.</td></tr>
+<tr><td><code>SUPPORTS</code></td><td class="num">8</td><td><b>Ruling → HSCode. The precedent.</b></td></tr>
+<tr><td><code>CLASSIFIED_AS</code>, <code>ORIGIN</code>, <code>DEST</code></td><td class="num">7 each</td><td>Product → HSCode / Country.</td></tr>
+<tr><td><code>BELONGS_TO</code>, <code>PART_OF</code>, <code>RELIEVES</code></td><td class="num">7 each</td><td>Department, shipment, programme links.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>The two queries that matter</h2>
+
+<p>
+  Most of the graph exists so the explorer has something to show. Two traversals actually change a
+  recommendation's score.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/graph.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def alt_classifications(conn, jur: str, code: str) -> list[dict]:
+    """Defensible alternative tariff items reachable via an ALT_CLASSIFICATION edge.
+
+    Tariff items are jurisdiction-scoped, so both ends of the edge are matched on
+    (jurisdiction, code) — 8528.52 in the Canadian schedule is a different node
+    from 8528.52 in the US one, and an edge must never cross between them.
+    """
+    rows = await run_cypher(
+        conn,
+        f"MATCH (:HSCode {props({'jur': jur, 'code': code})})"
+        f"-[r:ALT_CLASSIFICATION]->(alt:HSCode {props({'jur': jur})}) "
+        "RETURN alt.code, alt.description, r.rationale, r.ruling_id",
+        columns=("code", "description", "rationale", "ruling_id"),
+    )
+</code></pre>
+</figure>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/graph.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def treatments_covering(conn, jur: str, code: str, origin_iso: str) -> list[dict]:
+    """Treatment columns whose agreement both COVERS the item and INCLUDES the
+    origin country — the graph's confirmation of a preference claim.
+
+    The relational tables already know the rate and the beneficiary list; this
+    traversal is what turns "a cheaper column exists" into "a documented
+    agreement connects this good to this country", which is the difference
+    between a lead and a defensible claim.
+    """
+    rows = await run_cypher(
+        conn,
+        "MATCH (tr:Treatment)-[:RATE_FOR]->"
+        f"(:HSCode {props({'jur': jur, 'code': code})}), "
+        "(tr)-[:UNDER]->(ta:TradeAgreement)-[:INCLUDES]->"
+        f"(:Country {props({'iso': origin_iso})}) "
+        "RETURN tr.code, ta.id, ta.name",
+        columns=("code", "agreement_id", "agreement_name"),
+    )
+</code></pre>
+</figure>
+
+<p>
+  That second one is a genuine graph query — a two-hop pattern with a join in the middle that
+  would be a three-table join and a subquery in SQL. Expressing it as a pattern is clearer, and
+  the pattern is the thing a reviewer needs to check.
+</p>
+
+<h2>Working with Apache AGE</h2>
+
+<p>
+  AGE puts an openCypher engine inside Postgres. It is powerful, and it has sharp edges that are
+  worth knowing before you touch <code>graph.py</code>.
+</p>
+
+<h3>Every connection needs configuring</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/db.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def _configure(conn: psycopg.AsyncConnection) -> None:
+    await register_vector_async(conn)
+    async with conn.cursor() as cur:
+        await cur.execute("LOAD 'age';")
+        await cur.execute('SET search_path = ag_catalog, "$user", public;')
+    await conn.commit()
+</code></pre>
+</figure>
+
+<p>
+  Both settings are per-session, not per-database. The pool's <code>configure</code> hook runs this
+  on every new connection, which is why cypher works on any connection you lease rather than
+  failing intermittently depending on which one you got.
+</p>
+
+<h3>Cypher must be a dollar-quoted constant — and that is a security problem</h3>
+
+<p>
+  AGE requires the query as a literal SQL string constant. It cannot bind parameters the normal
+  way. So values must be inlined into the query text — including values that originated in an
+  uploaded document.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/graph.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# AGE requires the query as a dollar-quoted string constant (not a normal
+# quoted literal), and the property-map braces must pass through verbatim, so
+# the query is wrapped in a dollar tag and concatenated as SQL. Values can
+# originate from user uploads (product descriptions), so a *fixed* tag would
+# be an injection vector — generate a random tag and ensure the query can't
+# contain it.
+tag = f"$cy{secrets.token_hex(8)}$"
+while tag in query:  # astronomically unlikely; loop for completeness
+    tag = f"$cy{secrets.token_hex(8)}$"
+q_block = sql.SQL(f"{tag}{query}{tag}")
+</code></pre>
+</figure>
+
+<div class="callout danger">
+  <span class="tag">Why the random tag is load-bearing</span>
+  With a fixed tag like <code>$cy$</code>, a product description containing <code>$cy$</code>
+  would terminate the string constant early and let the rest of the description be parsed as SQL.
+  Product descriptions come from uploaded files. A random 16-hex-character tag, checked for
+  absence in the query, makes that impossible. <b>Do not "simplify" this to a fixed tag.</b>
+</div>
+
+<p>The complementary half is escaping every inlined value:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/graph.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def cy_lit(value: Any) -> str:
+    """Render a Python value as a Cypher literal (escaping strings)."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    s = str(value).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{s}'"
+</code></pre>
+</figure>
+
+<h3>Results come back as agtype</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/graph.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def parse_agtype(raw: Any) -> Any:
+    """Parse a returned agtype text value into a Python object."""
+    if raw is None or not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    for suffix in ("::vertex", "::edge", "::path"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+            break
+    try:
+        return json.loads(s)
+    except (ValueError, TypeError):
+        return s
+</code></pre>
+</figure>
+
+<p>
+  AGE returns JSON with a type suffix appended — <code>{"id": 1, ...}::vertex</code>. Strip the
+  suffix, then parse. The fallback to returning the raw string matters for scalar returns like
+  <code>RETURN alt.code</code>, which come back as a bare quoted string.
+</p>
+
+<h2>The graph is a projection, never a source</h2>
+
+<p>
+  <code>build_graph()</code> drops and recreates the whole graph on every setup run.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/scripts/setup.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+await cur.execute("SELECT count(*) AS n FROM ag_catalog.ag_graph WHERE name = 'customs'")
+if (await cur.fetchone())["n"]:
+    await cur.execute("SELECT drop_graph('customs', true)")
+await cur.execute("SELECT create_graph('customs')")
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why rebuild instead of incrementally sync?</span>
+  A graph that is incrementally maintained alongside a relational source will eventually disagree
+  with it — a failed transaction, a missed hook, a manual fix in SQL. When the graph is what
+  decides whether a recommendation auto-approves, a stale edge is a wrong filing. Rebuilding takes
+  seconds at this scale and makes drift impossible by construction. At production scale you would
+  keep the property and change the mechanism, not drop the property.
+</div>
+
+<h3>Rate edges are a snapshot; the figure never comes from them</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/scripts/setup.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Treatment -> HSCode carries the rate in force today: the graph confirms
+# a column is priced for an item; the figure still comes from a date-scoped
+# relational lookup at costing time.
+for r in rates:
+    await _edge(conn, "Treatment",
+                {"jur": r["jurisdiction_iso"], "code": r["treatment_code"]},
+                "RATE_FOR", "HSCode",
+                {"jur": r["jurisdiction_iso"], "code": r["hs_code"]},
+                {"ad_valorem": float(r["ad_valorem"]),
+                 "rule_version": r["rule_version"] or ""})
+</code></pre>
+</figure>
+
+<p>
+  Note <code>float()</code>. Graph properties are display data — node sizes, tooltips, the
+  existence of a relationship. Nothing costed ever reads them, so a float here cannot corrupt a
+  figure. Confusing the two would be a real bug, which is why the comment is there.
+</p>
+
+<p>
+  Measure coverage is expanded from a prefix onto the items it actually reaches, so the explorer
+  can show what an order touches:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/scripts/setup.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Expand the coverage prefix onto the items it actually reaches, so
+# the explorer can show what a measure touches.
+for h in hs:
+    if (h["jurisdiction_iso"] == m["jurisdiction_iso"]
+            and h["code"].startswith(m["hs_prefix"])):
+        await _edge(conn, "Measure", {"id": m["id"]}, "APPLIES_TO", "HSCode",
+                    {"jur": h["jurisdiction_iso"], "code": h["code"]})
+</code></pre>
+</figure>
+
+<h2>The interactive explorer</h2>
+
+<p>
+  The UI treats the graph as a control surface rather than a picture. Clicking a tariff-item node
+  applies every option that would move goods onto it, and re-costs the whole book.
+</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 700 190" role="img" aria-label="Graph explorer: node click becomes a batch impact request">
+    <defs>
+      <marker id="g2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+    <rect x="10" y="64" width="126" height="56" rx="10" fill="var(--accent-soft)" stroke="var(--accent)"/>
+    <text x="73" y="88" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--accent)">click a node</text>
+    <text x="73" y="105" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">8528.52.00.00</text>
+
+    <line x1="140" y1="92" x2="176" y2="92" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#g2)"/>
+
+    <rect x="180" y="52" width="150" height="80" rx="10" fill="var(--surface-sunken)" stroke="var(--line)"/>
+    <text x="255" y="74" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--ink)">local index</text>
+    <text x="255" y="92" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">/graph/options, fetched</text>
+    <text x="255" y="106" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">once, maps item →</text>
+    <text x="255" y="120" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">lines that can move</text>
+
+    <line x1="334" y1="92" x2="370" y2="92" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#g2)"/>
+
+    <rect x="374" y="52" width="150" height="80" rx="10" fill="var(--green-soft)" stroke="var(--green)" stroke-width="1.5"/>
+    <text x="449" y="74" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--green)">POST /graph/impact</text>
+    <text x="449" y="92" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">same rules engine</text>
+    <text x="449" y="106" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">as a single line,</text>
+    <text x="449" y="120" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">debounced 260 ms</text>
+
+    <line x1="528" y1="92" x2="564" y2="92" stroke="var(--muted)" stroke-width="1.4" marker-end="url(#g2)"/>
+    <rect x="568" y="64" width="122" height="56" rx="10" fill="var(--surface-sunken)" stroke="var(--line)"/>
+    <text x="629" y="88" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--ink)">real totals</text>
+    <text x="629" y="105" text-anchor="middle" font-size="10" fill="var(--ink-secondary)">with provenance</text>
+  </svg>
+</figure>
+
+<h3>Node size is the money on offer</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/GraphExplorer.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+// Width grows with the saving on offer, so the money is visible in
+// the shape of the graph before anything is clicked.
+const w = 108 + (actionable ? Math.sqrt(value / maxValue) * 54 : 0);
+</code></pre>
+</figure>
+
+<p>
+  Square root rather than linear, because area reads as magnitude and a linear width on a
+  rectangle over-weights the largest value badly.
+</p>
+
+<h3>The layout is deterministic and frozen</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/GraphExplorer.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+/** Deterministic force-directed layout, run once and frozen. */
+function layout(nodes: GraphNode[], edges: {...}[]): Map&lt;number, Placed&gt; {
+  // Seed on a ring by label so runs are reproducible and clusters start apart.
+  ...
+  for (let step = 0; step &lt; 260; step++) {
+    const alpha = 1 - step / 260;
+    // Repulsion — O(n^2) is fine at this scale and avoids a quadtree.
+    ...
+  }
+}
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why freeze it?</span>
+  A live force simulation looks impressive for about four seconds and is then actively hostile: it
+  is hard to read, hard to click, and the nodes are never where you left them. Running 260
+  iterations to convergence and stopping gives a stable diagram. Seeding deterministically by
+  label means the same data always produces the same picture, so a screenshot in a ticket matches
+  what the next person sees.
+</div>
+
+<h3>One option per product, enforced in the UI too</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/GraphExplorer.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+for (const s of batch) {
+  const key = selectionKey(s);
+  if (allOn) next.delete(key);
+  else {
+    // One option per product: selecting a second replaces the first,
+    // because a line can only take one lever.
+    for (const [k, v] of next) if (v.product_id === s.product_id) next.delete(k);
+    next.set(key, s);
+  }
+}
+</code></pre>
+</figure>
+
+<p>
+  The backend enforces the same rule independently. Two implementations of one invariant is
+  usually a smell; here the UI version exists so the interface behaves sensibly as you click, and
+  the backend version exists because the API is callable without the UI.
+</p>
+
+<h2>Reading the graph directly</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">psql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+LOAD 'age';
+SET search_path = ag_catalog, public;
+
+-- What node labels exist, and how many of each
+SELECT * FROM cypher('customs', $$
+  MATCH (n) RETURN labels(n)[0] AS label, count(*)
+$$) AS (label agtype, n agtype);
+
+-- Every defensible alternative in the Canadian schedule
+SELECT * FROM cypher('customs', $$
+  MATCH (a:HSCode {jur: 'CA'})-[r:ALT_CLASSIFICATION]->(b:HSCode)
+  RETURN a.code, b.code, r.rationale
+$$) AS (from_code agtype, to_code agtype, rationale agtype);
+
+-- Which items a surtax order actually reaches
+SELECT * FROM cypher('customs', $$
+  MATCH (m:Measure)-[:APPLIES_TO]->(h:HSCode)
+  WHERE m.kind = 'surtax'
+  RETURN m.ref, h.code
+$$) AS (ref agtype, code agtype);
+</code></pre>
+</figure>
+
+<h2>Invariants</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Rule</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>An edge never crosses jurisdictions</td><td>The same eight digits mean different things in each schedule.</td></tr>
+<tr><td>The graph is rebuilt, never incrementally synced</td><td>A stale edge would change whether a recommendation auto-approves.</td></tr>
+<tr><td>The random dollar tag stays random</td><td>A fixed tag is injectable from uploaded document text.</td></tr>
+<tr><td>Graph properties are display-only</td><td>Costed figures always come from a date-scoped relational lookup.</td></tr>
+<tr><td><code>LOAD 'age'</code> runs per connection</td><td>It is a session setting, not a database one.</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The rules engine · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">How it is built</div>
+<h1>The rules engine</h1>
+<p class="lede">
+  Five modules, 864 lines, in <code>backend/app/rules/</code>. Every dollar figure the product
+  displays is produced here. Nothing in this directory imports the database, the network, or the
+  LLM — it takes plain dicts and Decimals in and returns Decimals out, which is why all of it can
+  be tested in about a second.
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Module</th><th class="num">Lines</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td><code>duty.py</code></td><td class="num">181</td><td>Schedule rate + stacked measures. Deferral financing value.</td></tr>
+<tr><td><code>tax.py</code></td><td class="num">129</td><td>GST/HST/PST/QST and US fees. Recoverable versus real.</td></tr>
+<tr><td><code>margin.py</code></td><td class="num">107</td><td>Landed cost, margin, and the customer/company split.</td></tr>
+<tr><td><code>engine.py</code></td><td class="num">272</td><td>Evaluate a candidate: cost it, score it, gate it, cite it.</td></tr>
+<tr><td><code>levers.py</code></td><td class="num">120</td><td>The closed, jurisdiction-scoped catalog of what can be suggested.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Decimal, never float</h2>
+
+<p>
+  The first rule, and the least negotiable. Every monetary value is a <code>Decimal</code>,
+  quantized to cents with <code>ROUND_HALF_UP</code>.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/duty.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+CENTS = Decimal("0.01")
+
+def _money(x) -> Decimal:
+    return Decimal(str(x))          # note: str(x), not Decimal(x)
+
+def _cents(x: Decimal) -> Decimal:
+    return x.quantize(CENTS, ROUND_HALF_UP)
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why <code>Decimal(str(x))</code> and not <code>Decimal(x)</code></span>
+  <code>Decimal(0.1)</code> gives
+  <code>0.1000000000000000055511151231257827…</code> — it faithfully converts the binary float,
+  including its error. <code>Decimal(str(0.1))</code> gives exactly <code>0.1</code>. Since values
+  arrive from JSON as floats, going through <code>str</code> is what stops the float error
+  entering the arithmetic in the first place.
+</div>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> Why banker's rounding is wrong here</summary>
+  <div class="body">
+    <p>
+      Python's default is <code>ROUND_HALF_EVEN</code> ("banker's rounding"), which rounds 0.5 to
+      the nearest even digit. It is statistically unbiased over many operations, which is why it
+      is the default.
+    </p>
+    <p>
+      Customs is not a statistical context. A declaration is a single legal statement, and the
+      convention agencies use is round-half-up. Matching that convention matters more than
+      minimising aggregate bias — if your figure differs from the agency's by a cent, you get to
+      explain why. The test suite pins this explicitly:
+    </p>
+    <figure class="code">
+      <figcaption><span class="grow">backend/tests/test_duty.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_rounding_to_cents_half_up():
+    # 10.005 * 1 * 1.0 -> 10.01 (round half up at the cent)
+    assert duty.ad_valorem_duty(Decimal("10.005"), 1, Decimal("1.0")) == Decimal("10.01")
+</code></pre>
+    </figure>
+  </div>
+</details>
+
+<h2>duty.py — two layers, kept apart</h2>
+
+<p>
+  A customs line is assessed in two layers that behave differently, so the code keeps them
+  separate rather than folding them into one effective rate.
+</p>
+
+<div class="formula">
+<span class="lbl">schedule_duty</span>  = value × qty × ad_valorem  +  qty × specific<br>
+<span class="lbl">measures_duty</span>  = Σ ( value × qty × m.ad_valorem + qty × m.specific )<br>
+<span class="lbl">─────────────────────────────────────────────────────────</span><br>
+<span class="lbl">total_duty</span>     = schedule_duty + measures_duty
+</div>
+
+<p>
+  The schedule rate is for the <b>claimed treatment column</b>, and a preferential claim replaces
+  it. The measures are surtax orders and SIMA findings, and a preferential claim does
+  <em>not</em> remove them.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/duty.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def assess_duty(
+    declared_value, quantity, treatment_code: str,
+    ad_valorem, specific_per_unit=0,
+    measures: list[dict] | None = None,
+    exclude_measures: set[str] | None = None,
+) -> DutyBreakdown:
+    """Assess a full line: schedule rate for the claimed treatment, plus every
+    additional measure that covers it.
+
+    `exclude_measures` names measures (by authority_ref, falling back to name)
+    that a lever removes — remission granted, or the good moving outside the
+    instrument's coverage.
+    """
+    excluded = exclude_measures or set()
+    schedule = line_duty(declared_value, quantity, ad_valorem, specific_per_unit)
+    charges: list[MeasureCharge] = []
+    for m in measures or []:
+        key = m.get("authority_ref") or m.get("name")
+        if key in excluded:
+            continue
+        charges.append(measure_charge(m, declared_value, quantity))
+    measures_duty = _cents(sum((c.amount for c in charges), start=Decimal("0")))
+    return DutyBreakdown(
+        value_for_duty=line_value(declared_value, quantity),
+        treatment_code=treatment_code,
+        schedule_duty=schedule,
+        measures_duty=measures_duty,
+        total_duty=_cents(schedule + measures_duty),
+        charges=tuple(charges),
+    )
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why not one folded rate?</span>
+  An earlier design added the surtax into the ad-valorem rate before costing — 5% + 7.5% = 12.5%,
+  one multiplication. It is simpler and it is wrong for the product, because the answer the user
+  needs is <em>"which of these does this option remove?"</em>. Once folded, that information is
+  gone. Keeping each measure as its own <code>MeasureCharge</code> with its own amount and
+  authority reference is what lets the UI strike through the surtax a reclassification escapes,
+  and lets the export list it by order number.
+</div>
+
+<h3>Deferral is not saving</h3>
+
+<p>
+  A bonded warehouse or a foreign-trade zone postpones duty. It does not reduce it. Reporting the
+  deferred duty as a saving would overstate it by an order of magnitude.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/duty.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def deferral_benefit(amount, annual_rate, days: int) -> Decimal:
+    """Financing value of deferring `amount` for `days` at `annual_rate`.
+
+    A bonded warehouse or FTZ does not reduce duty — it postpones it. The honest
+    benefit is the carrying cost of the money, not the duty itself.
+    """
+    return _cents(_money(amount) * _money(annual_rate) * Decimal(int(days)) / Decimal(365))
+</code></pre>
+</figure>
+
+<p>
+  On the steel line in the seed data, this is the difference between claiming
+  <b>$200,408</b> and correctly reporting <b>$3,953.25</b>.
+</p>
+
+<h2>tax.py — recoverable is not a cost</h2>
+
+<p>
+  Most of this module is arithmetic. One function encodes an actual rule.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/tax.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def select_applicable(rows: list[dict], region_code: str | None) -> list[dict]:
+    """Pick the tax rows that actually apply to a shipment released in `region_code`.
+
+    Federal rows apply everywhere *except* where a harmonized (HST) rate exists
+    for the region — HST subsumes the federal GST rather than stacking on it.
+    """
+    federal = [r for r in rows if r["region_code"] == "FED"]
+    # A caller may pass 'FED' itself (US fees have no sub-region); don't count
+    # those rows twice.
+    regional = [
+        r for r in rows
+        if r["region_code"] == (region_code or "") and r["region_code"] != "FED"
+    ]
+    has_hst = any(r["kind"] == "hst" for r in regional)
+    if has_hst:
+        federal = [r for r in federal if r["kind"] != "gst"]
+    return federal + regional
+</code></pre>
+</figure>
+
+<p>
+  In Ontario that yields one 13% HST row. In British Columbia it yields 5% GST plus 7% PST. The
+  double-count guard on the middle branch was a real bug — passing <code>"FED"</code> as the
+  region matched both lists and charged the US merchandise processing fee twice.
+</p>
+
+<h3>The split that matters commercially</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/tax.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+total = _cents(sum((c.amount for c in charges), start=Decimal("0")))
+recoverable = _cents(sum((c.amount for c in charges if c.recoverable), start=Decimal("0")))
+return TaxAssessment(
+    charges=tuple(charges),
+    total=total,
+    recoverable=recoverable,
+    non_recoverable=_cents(total - recoverable),
+)
+</code></pre>
+</figure>
+
+<div class="callout good">
+  <span class="tag">Why this split earns its place</span>
+  A registered business reclaims GST/HST as an input tax credit. The money leaves at release and
+  comes back at the next filing. Putting it into landed cost overstates cost of goods and
+  understates margin — on the monitor line, by <b>$21,937</b> on a $173,000 landed cost. So
+  recoverable tax is excluded from landed cost and surfaced separately as
+  <code>tax_float</code>: real working capital, but never a margin cost.
+</div>
+
+<p>
+  Fee floors and caps are applied after the multiplication, which is what makes the US
+  merchandise processing fee behave correctly at both extremes:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/tax.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+amount = _cents(base * rate)
+# Per-entry floors and caps (the US merchandise processing fee).
+if r.get("min_amount") is not None:
+    amount = max(amount, _money(r["min_amount"]))
+if r.get("max_amount") is not None:
+    amount = min(amount, _money(r["max_amount"]))
+</code></pre>
+</figure>
+
+<h2>margin.py — where the money lands</h2>
+
+<div class="formula">
+<span class="lbl">landed</span>  = (declared + freight) × qty + duty + <em>non_recoverable_tax</em><br>
+<span class="lbl">revenue</span> = sell_price × qty<br>
+<span class="lbl">margin</span>  = revenue − landed<br>
+<span class="lbl">tax_float</span> = recoverable_tax        <span class="lbl">← reported, never in landed</span>
+</div>
+
+<p>
+  A saving is then split between the two parties. The brokerage decides how much of it to pass
+  through as a price cut and how much to keep as margin.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/margin.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def split_saving(saving: Decimal, customer_share) -> tuple[Decimal, Decimal]:
+    """Split a duty saving into (customer_benefit, company_benefit). The share is
+    clamped to [0, 1]; the two parts always sum exactly to the saving."""
+    share = max(Decimal("0"), min(Decimal("1"), _money(customer_share)))
+    customer = _cents(_money(saving) * share)
+    company = _cents(_money(saving) - customer)
+    return customer, company
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag">A one-line detail worth noticing</span>
+  The company share is computed as <code>saving − customer</code>, not as
+  <code>saving × (1 − share)</code>. Rounding both sides independently can produce two halves that
+  sum to a cent more or less than the whole. Deriving the second from the first makes the identity
+  exact by construction — and a saving that does not add up is the kind of thing a broker notices
+  immediately and never trusts again.
+</div>
+
+<p>
+  Products without a sell price still work. Margin fields come back <code>None</code> and the duty
+  arithmetic stands on its own:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/margin.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+if sell_price is None:
+    return {**out, "revenue": None, "margin": None, "margin_pct": None}
+</code></pre>
+</figure>
+
+<h2>engine.py — cost it, score it, gate it, cite it</h2>
+
+<p>
+  A <code>Candidate</code> names a rate structure on <b>both</b> sides of the comparison, rather
+  than a single rate:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+@dataclass
+class RateSpec:
+    """One side of a comparison: what the line costs under a given classification
+    and treatment column, including the measures that stack on it."""
+    treatment_code: str = "MFN"
+    ad_valorem: Decimal | float = 0
+    specific_rate: Decimal | float = 0
+    measures: list[dict] = field(default_factory=list)
+    exclude_measures: set[str] = field(default_factory=set)
+
+
+@dataclass
+class Candidate:
+    lever: str
+    from_hs: str | None = None
+    to_hs: str | None = None
+    current: RateSpec = field(default_factory=RateSpec)
+    # None for levers that do not change the rate structure (relief programmes,
+    # deferral) — those supply `direct_saving` instead.
+    proposed: RateSpec | None = None
+    direct_saving: Decimal | None = None
+
+    # Structural evidence — the only inputs to confidence.
+    similarity: float = 0.0           # pgvector cosine similarity of the match
+    graph_confirmed: bool = False     # the supporting edge/path exists in AGE
+    has_ruling: bool = False
+    eligibility_confirmed: bool = False   # origin is on the treatment's list
+    requires_origin_proof: bool = False
+    remission_documented: bool = False
+</code></pre>
+</figure>
+
+<h3>Confidence is structural, never model-stated</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def confidence_score(c: Candidate) -> float:
+    """Deterministic confidence from structural evidence (no LLM input)."""
+    sim = max(0.0, min(1.0, float(c.similarity)))
+
+    if c.lever == "tariff_treatment_claim":
+        base = 0.55 if c.eligibility_confirmed else 0.20
+        base += 0.25 if c.graph_confirmed else 0.0   # agreement covers the item
+        base += 0.15 * sim
+        if c.requires_origin_proof:
+            # The rate is certain; holding a valid certification is not.
+            base -= 0.05
+
+    elif c.lever == "surtax_remission":
+        base = 0.40
+        base += 0.20 if c.remission_documented else 0.0
+
+    elif c.lever in ("duty_relief_program", "duty_drawback"):
+        # The programme exists in the reference data and the arithmetic is exact,
+        # so the *figure* is well supported. Whether this importer holds the
+        # licence is a separate question, handled by the always_review gate below
+        # rather than by pretending the number is uncertain.
+        base = 0.75
+
+    elif c.lever == "bonded_warehouse_deferral":
+        base = 0.70
+
+    else:  # hs_reclassification and other code-shift levers
+        base = 0.30
+        base += 0.30 if c.graph_confirmed else 0.0   # ALT_CLASSIFICATION edge exists
+        base += 0.20 if c.has_ruling else 0.0        # supporting ruling exists
+        base += 0.20 * sim
+
+    return round(max(0.0, min(base, 0.99)), 3)
+</code></pre>
+</figure>
+
+<p>
+  Every term is a checkable fact. Nothing here came from a model, so the number is reproducible
+  across machines and stable across providers. The cap at 0.99 is a small honesty measure: the
+  system never claims certainty.
+</p>
+
+<div class="callout why">
+  <span class="tag">Why semantic similarity is weighted so lightly</span>
+  Vector similarity contributes at most 0.20 and, on the monitor example, contributes 0.03. Cosine
+  similarity is genuinely good at <em>finding</em> a candidate worth looking at and genuinely bad
+  at <em>proving</em> one is correct. Weighting it heavily would let a plausible-sounding wrong
+  answer clear the auto-approve threshold. The evidence that moves the number is the documented
+  relationship and the ruling.
+</div>
+
+<h3>Confidence measures evidence; the gate measures authority</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+confidence = confidence_score(c)
+lever = LEVERS.get(c.lever)
+gated_by_program = bool(lever and lever.always_review)
+approved = (
+    confidence >= settings.confidence_threshold
+    and sav > 0
+    and not gated_by_program
+)
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag">These are two different questions</span>
+  A drawback claim can be extremely well evidenced — the programme exists, the arithmetic is
+  exact, confidence 0.75 — and still must never auto-approve, because whether <em>this</em>
+  importer holds the licence is not something the database knows.
+  <br><br>
+  The tempting shortcut is to express that by giving the lever a low confidence score. That is a
+  lie about the evidence, and it corrupts the meaning of the number everywhere else. Instead the
+  score stays honest and a separate boolean does the gating.
+</div>
+
+<h3>Every figure carries its sources</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+seen_after = {ch.authority_ref or ch.name for ch in (after.charges if after else ())}
+for ch in before.charges:
+    key = ch.authority_ref or ch.name
+    items.append({
+        "kind": ch.kind,
+        "label": ch.name,
+        "reference": ch.authority_ref,
+        "detail": f"{float(ch.ad_valorem) * 100:.2f}% additional duty"
+                  + ("" if key in seen_after else " — removed by this option"),
+        "rule_version": ch.rule_version,
+        "effective_from": ch.effective_from,
+        "removed": key not in seen_after and after is not None,
+    })
+</code></pre>
+</figure>
+
+<p>
+  Comparing the measures before and after is what produces the <code>removed: true</code> flag —
+  which the UI renders as a struck-through line, and which is usually the most interesting fact
+  about the whole recommendation.
+</p>
+
+<h2>levers.py — a closed catalog</h2>
+
+<p>
+  The set of things the system may suggest is enumerated, not open-ended. Three flags carry the
+  honesty of each entry.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/levers.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+@dataclass(frozen=True)
+class Lever:
+    key: str
+    label: str
+    description: str
+    auto: bool                      # computed deterministically by this POC
+    category: str                   # classification | origin | measures | programs | structure
+    jurisdictions: tuple[str, ...] = ALL_JURISDICTIONS
+    always_review: bool = False
+    requires: tuple[str, ...] = ()  # scenario inputs the lever needs to be real
+
+    def available_in(self, jurisdiction: str | None) -> bool:
+        return jurisdiction is None or jurisdiction in self.jurisdictions
+</code></pre>
+</figure>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Lever</th><th>Auto</th><th>Gate</th><th>Where</th><th>Needs</th></tr></thead>
+<tbody>
+<tr><td><code>hs_reclassification</code></td><td><span class="badge auto">auto</span></td><td>—</td><td>CA US</td><td>—</td></tr>
+<tr><td><code>tariff_treatment_claim</code></td><td><span class="badge auto">auto</span></td><td>—</td><td>CA US</td><td>—</td></tr>
+<tr><td><code>surtax_remission</code></td><td><span class="badge auto">auto</span></td><td><span class="badge gate">review</span></td><td><span class="badge ca">CA</span></td><td>—</td></tr>
+<tr><td><code>duty_relief_program</code></td><td><span class="badge auto">auto</span></td><td><span class="badge gate">review</span></td><td><span class="badge ca">CA</span></td><td><code>reexport_share</code></td></tr>
+<tr><td><code>duty_drawback</code></td><td><span class="badge auto">auto</span></td><td><span class="badge gate">review</span></td><td>CA US</td><td><code>reexport_share</code></td></tr>
+<tr><td><code>bonded_warehouse_deferral</code></td><td><span class="badge auto">auto</span></td><td><span class="badge gate">review</span></td><td>CA US</td><td><code>deferral_days</code></td></tr>
+<tr><td><code>first_sale_valuation</code></td><td><span class="badge manual">manual</span></td><td><span class="badge gate">review</span></td><td><span class="badge us">US only</span></td><td>—</td></tr>
+<tr><td><code>value_for_duty_deductions</code></td><td><span class="badge manual">manual</span></td><td><span class="badge gate">review</span></td><td><span class="badge ca">CA</span></td><td>—</td></tr>
+<tr><td><code>sima_normal_value</code></td><td><span class="badge manual">manual</span></td><td><span class="badge gate">review</span></td><td><span class="badge ca">CA</span></td><td>—</td></tr>
+<tr><td><code>gst_cashflow</code></td><td><span class="badge manual">manual</span></td><td><span class="badge gate">review</span></td><td><span class="badge ca">CA</span></td><td>—</td></tr>
+<tr><td><code>tariff_engineering</code></td><td><span class="badge manual">manual</span></td><td>—</td><td>CA US</td><td>—</td></tr>
+<tr><td><code>origin_shift</code></td><td><span class="badge manual">manual</span></td><td>—</td><td>CA US</td><td>—</td></tr>
+<tr><td><code>de_minimis</code></td><td><span class="badge manual">manual</span></td><td>—</td><td>CA US</td><td>—</td></tr>
+<tr><td><code>consolidation_splitting</code></td><td><span class="badge manual">manual</span></td><td>—</td><td>CA US</td><td>—</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout why">
+  <span class="tag">Why levers carry jurisdictions</span>
+  First-sale valuation is a US concept. Canada values on the last sale to a purchaser in Canada,
+  so the lever does not exist there. Suggesting it to a Canadian broker is worse than suggesting
+  nothing — it wastes their time and it damages their trust in every other suggestion the system
+  makes. The catalog filters by jurisdiction before anything is offered.
+</div>
+
+<h3>Programme levers stay silent by default</h3>
+
+<p>
+  <code>requires</code> names the scenario facts a lever needs. Duty relief needs someone to
+  assert that goods will be re-exported; deferral needs a number of days. Both default to zero,
+  so the levers produce nothing until a human states the fact:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+reexport = Decimal(str(max(0.0, min(1.0, float(scenario.get("reexport_share") or 0)))))
+deferral_days = int(scenario.get("deferral_days") or 0)
+if reexport <= 0 and deferral_days <= 0:
+    return []
+</code></pre>
+</figure>
+
+<p>
+  Without this, every line in the book would show a drawback "saving" equal to its whole duty —
+  a headline number that is technically computable and completely made up.
+</p>
+
+<h2>Worked example, in code</h2>
+
+<p>
+  This is the monitor from the overview, expressed as the engine sees it. It is also
+  <a href="testing.html">a real test</a>.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_escaping_a_surtax_dominates_the_base_rate_difference():
+    """The commercial point of the Canadian model: a 5% -> 0% base-rate move is
+    worth far less than the 75% surtax the same move escapes."""
+    surtax = _measure("Surtax Order — TV apparatus", "0.75", "SOR/2024-TV")
+    c = Candidate(
+        lever="hs_reclassification",
+        from_hs="8528.72.00.00", to_hs="8528.52.00.00",
+        current=RateSpec("MFN", Decimal("0.05"), measures=[surtax]),
+        proposed=RateSpec("MFN", Decimal("0.00"), measures=[]),
+        similarity=0.9, graph_confirmed=True, has_ruling=True,
+    )
+    rec = engine.evaluate({"id": 2, "declared_value": Decimal("100.00"),
+                           "unit_count": 100, "dest_iso": "CA"}, c)
+    # 10,000 value: 500 base + 7,500 surtax = 8,000 before; 0 after.
+    assert rec["current_duty"] == Decimal("8000.00")
+    assert rec["proposed_duty"] == Decimal("0.00")
+    assert rec["saving"] == Decimal("8000.00")
+    removed = [p for p in rec["provenance"] if p.get("removed")]
+    assert len(removed) == 1
+    assert "removed by this option" in removed[0]["detail"]
+</code></pre>
+</figure>
+
+<p>And the counterpart, which pins the rule that a preference does not remove a measure:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_preference_claim_does_not_remove_a_surviving_measure():
+    """A preferential treatment replaces the schedule rate but not a surtax."""
+    surtax = _measure("Surtax Order — steel", "0.25", "SOR/2024-STEEL")
+    c = Candidate(
+        lever="tariff_treatment_claim",
+        from_hs="7208.51.00.10", to_hs="7208.51.00.10",
+        current=RateSpec("MFN", Decimal("0.05"), measures=[surtax]),
+        proposed=RateSpec("CPTPT", Decimal("0.00"), measures=[surtax]),
+        eligibility_confirmed=True, graph_confirmed=True, similarity=1.0,
+    )
+    rec = engine.evaluate({"id": 3, "declared_value": Decimal("1000.00"),
+                           "unit_count": 10, "dest_iso": "CA"}, c)
+    # 10,000 value: (500 + 2500) -> (0 + 2500). Only the base rate goes.
+    assert rec["current_duty"] == Decimal("3000.00")
+    assert rec["proposed_duty"] == Decimal("2500.00")
+    assert rec["saving"] == Decimal("500.00")
+</code></pre>
+</figure>
+
+<p>
+  Note the surtax appearing in <em>both</em> <code>RateSpec</code>s. That is the whole rule,
+  expressed as data rather than as a special case in the arithmetic.
+</p>
+
+<h2>Rules the engine must keep</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Invariant</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Decimal only, ROUND_HALF_UP at cents</td><td>Matches agency convention; no float drift.</td></tr>
+<tr><td>Totals are per currency</td><td>CAD and USD are never summed. <code>batch_impact</code> reports <code>mixed_currency</code> instead of adding.</td></tr>
+<tr><td>A preference does not remove a surviving measure</td><td>Otherwise preference claims are over-valued by a large multiple.</td></tr>
+<tr><td>Deferral is financing, not saving</td><td>Otherwise the figure is off by an order of magnitude.</td></tr>
+<tr><td>Recoverable tax is not landed cost</td><td>Otherwise COGS is overstated and margin understated.</td></tr>
+<tr><td>The two halves of a split sum exactly to the saving</td><td>Rounding both independently can break the identity.</td></tr>
+<tr><td>Confidence comes only from structural signals</td><td>Reproducible across machines and providers.</td></tr>
+<tr><td>No database, network or LLM import in <code>rules/</code></td><td>Keeps the whole layer unit-testable in a second.</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

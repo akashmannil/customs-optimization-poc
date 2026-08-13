@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overview · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Start here</div>
+<h1>Customs Optimization Engine</h1>
+<p class="lede">
+  A local-first system for a Canadian customs brokerage. It reads product and shipment
+  documents, works out what the importer is actually paying to bring goods into the country,
+  finds the legal ways to pay less, and shows what that is worth to both the brokerage and its
+  customer — with a defensible source behind every number.
+</p>
+
+<p>
+  These docs are written for someone who has never worked on customs software. Every section
+  starts plain, then goes deeper. Where a decision could reasonably have gone another way,
+  there is a <b>Why it works this way</b> box explaining the trade-off, because the reasoning is
+  usually more useful than the code.
+</p>
+
+<h2>The problem, in one paragraph</h2>
+
+<p>
+  When a company imports goods, a customs broker files a declaration. That declaration says what
+  the goods are (a code from a giant government catalogue), where they came from, and what they
+  are worth. Those three facts decide how much duty and tax the importer pays. Get the code
+  slightly wrong — and it is genuinely easy to — and a shipment can attract a <b>100% surtax</b>
+  that a correct, equally defensible code would have avoided entirely. Brokers know this. What
+  they lack is the time to re-check every line of every shipment against a tariff schedule that
+  runs to thousands of pages and changes several times a year.
+</p>
+
+<p>
+  This system does that re-checking. It costs each line, finds the alternatives, proves each one
+  against a ruling or an agreement, and refuses to guess.
+</p>
+
+<h2>The one rule everything follows</h2>
+
+<div class="callout">
+  <span class="tag">Core invariant</span>
+  The LLM <b>reads and explains</b>. Structured data <b>decides</b>. A deterministic rules engine
+  <b>computes every dollar figure</b>. No model output may ever become a duty amount, a saving, a
+  margin, a tax, or a confidence score.
+</div>
+
+<p>
+  This is not caution for its own sake. A customs declaration is a legal filing. If a language
+  model invents a duty rate that is 2% off and nobody notices, the importer under-pays, and two
+  years later the agency re-assesses with interest and penalties. So the model is allowed to do
+  the things models are good at — reading messy documents, proposing candidates, writing an
+  explanation a human can check — and is structurally prevented from doing arithmetic.
+</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 720 260" role="img" aria-label="Diagram: the LLM proposes, structured data decides, the rules engine computes">
+    <defs>
+      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+
+    <rect x="8" y="46" width="150" height="86" rx="12" fill="var(--violet-soft)" stroke="var(--violet)" stroke-width="1.5"/>
+    <text x="83" y="76" text-anchor="middle" font-size="13" font-weight="600" fill="var(--violet)">LLM</text>
+    <text x="83" y="97" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">reads documents,</text>
+    <text x="83" y="112" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">proposes, explains</text>
+
+    <line x1="162" y1="89" x2="212" y2="89" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#ar)"/>
+
+    <rect x="216" y="46" width="160" height="86" rx="12" fill="var(--surface-sunken)" stroke="var(--line)" stroke-width="1.5"/>
+    <text x="296" y="76" text-anchor="middle" font-size="13" font-weight="600" fill="var(--ink)">Structured data</text>
+    <text x="296" y="97" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">validated fields,</text>
+    <text x="296" y="112" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">dated rule rows</text>
+
+    <line x1="380" y1="89" x2="430" y2="89" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#ar)"/>
+
+    <rect x="434" y="30" width="180" height="118" rx="12" fill="var(--green-soft)" stroke="var(--green)" stroke-width="2"/>
+    <text x="524" y="60" text-anchor="middle" font-size="13" font-weight="600" fill="var(--green)">Rules engine</text>
+    <text x="524" y="81" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">Decimal arithmetic</text>
+    <text x="524" y="96" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">duty · tax · margin</text>
+    <text x="524" y="111" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">confidence · gating</text>
+    <text x="524" y="132" text-anchor="middle" font-size="10" font-weight="600" fill="var(--green)">every $ figure</text>
+
+    <line x1="618" y1="89" x2="668" y2="89" stroke="var(--muted)" stroke-width="1.5" marker-end="url(#ar)"/>
+    <text x="690" y="86" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">to</text>
+    <text x="690" y="100" text-anchor="middle" font-size="11" fill="var(--ink-secondary)">the UI</text>
+
+    <path d="M 83 140 L 83 200 L 524 200 L 524 158" fill="none" stroke="var(--red)" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <text x="300" y="222" text-anchor="middle" font-size="11.5" font-weight="600" fill="var(--red)">
+      no path exists from the model to a figure — this is enforced by the type signatures
+    </text>
+  </svg>
+  <figcaption>
+    Read <code>backend/app/llm/base.py</code> and notice what is missing: not one provider method
+    returns a number. <code>extract()</code> returns fields, <code>explain()</code> returns prose,
+    <code>propose_rules()</code> returns proposals that a human must approve. That absence is the
+    architecture.
+  </figcaption>
+</figure>
+
+<h2>A worked example</h2>
+
+<p>
+  Everything below is real output from the running system, on the seed data. It is worth reading
+  once end to end — it makes the rest of the docs concrete.
+</p>
+
+<p>
+  A brokerage imports <b>500 computer monitors</b> from China into Ontario. Each is declared at
+  <b>CA$300</b>. They are currently classified under tariff item <code>8528.72.00.00</code> —
+  "reception apparatus for television".
+</p>
+
+<h3>Step 1 — what is being paid now</h3>
+
+<div class="formula">
+<span class="lbl">value for duty</span>  = 300.00 × 500 units            = <em>150,000.00</em><br>
+<span class="lbl">schedule duty</span>   = 150,000 × 5.00%  (MFN column)  = <em>7,500.00</em><br>
+<span class="lbl">surtax</span>          = 150,000 × 7.50%  (SOR/2024-TV) = <em>11,250.00</em><br>
+<span class="lbl">─────────────────────────────────────────────────</span><br>
+<span class="lbl">total duty</span>      = 7,500 + 11,250                 = <em>18,750.00</em><br>
+<span class="lbl">HST (Ontario)</span>   = (150,000 + 18,750) × 13%       = <em>21,937.50</em>  <span class="lbl">← recoverable</span><br>
+<span class="lbl">landed cost</span>    = (300 + 8.50) × 500 + 18,750     = <em>173,000.00</em><br>
+<span class="lbl">margin</span>         = 449.00 × 500 − 173,000          = <em>51,500.00</em>  <span class="lbl">(22.9%)</span>
+</div>
+
+<p>
+  Two things here surprise people new to the domain. First, the <b>surtax is bigger than the
+  duty</b> — 11,250 against 7,500. Second, the HST is not in landed cost at all, because a
+  registered business claims it back. It is a cash-flow cost, not a margin cost, and treating it
+  as either one incorrectly misstates the business.
+</p>
+
+<h3>Step 2 — what the engine finds</h3>
+
+<p>
+  The monitor has no television tuner. A ruling on file says a display without a tuner, used
+  principally with a computer, belongs under <code>8528.52.00.00</code> instead — which is duty
+  free, <em>and</em> falls outside the surtax order, because that order names only the
+  <code>8528.72</code> breakout.
+</p>
+
+<div class="formula">
+<span class="lbl">proposed duty</span>  = 0 schedule + 0 surtax           = <em>0.00</em><br>
+<span class="lbl">saving</span>         = 18,750 − 0                      = <em>18,750.00</em><br>
+<span class="lbl">─────────────────────────────────────────────────</span><br>
+<span class="lbl">customer share</span> = 18,750 × 50%   → unit price 449.00 → <em>430.25</em><br>
+<span class="lbl">company share</span>  = 18,750 × 50%   → margin 51,500 → <em>60,875.00</em><br>
+<span class="lbl">tax float</span>      = 21,937.50 → <em>19,500.00</em>   <span class="lbl">(2,437.50 less working capital tied up)</span>
+</div>
+
+<div class="callout good">
+  <span class="tag">The point</span>
+  The base-rate difference is 5% — worth 7,500. The <b>surtax the reclassification escapes is
+  worth 11,250</b>, half again as much. A system that only compared duty rates would find 40% of
+  the money. This is why the engine models measures separately from the rate rather than folding
+  them into one number.
+</div>
+
+<h3>Step 3 — why it is trustworthy</h3>
+
+<p>
+  The recommendation arrives with a confidence of <b>0.83</b> and a status of
+  <b>auto-approved</b>. That confidence is not a model's opinion. It is computed from structural
+  facts:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules/engine.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+else:  # hs_reclassification and other code-shift levers
+    base = 0.30
+    base += 0.30 if c.graph_confirmed else 0.0   # ALT_CLASSIFICATION edge exists
+    base += 0.20 if c.has_ruling else 0.0        # supporting ruling exists
+    base += 0.20 * sim
+</code></pre>
+</figure>
+
+<p>
+  0.30 baseline, +0.30 because a documented alternative-classification relationship exists in the
+  knowledge graph, +0.20 because a ruling supports it, +0.20 × 0.15 semantic similarity =
+  <b>0.83</b>. Run it again on another machine and you get 0.83 again. Swap the language model for
+  a different one and you still get 0.83, because no part of that sum came from a model.
+</p>
+
+<p>
+  Note how little the semantic similarity contributes — 0.03 of 0.83. That is deliberate. Vector
+  similarity is good at <em>finding</em> a candidate and bad at <em>proving</em> one, so it is
+  weighted as a hint. The evidence that moves the number is the graph edge and the ruling.
+</p>
+
+<p>
+  And the figure carries its sources. Hovering it in the UI shows all four:
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Kind</th><th>Source</th><th>Rule version</th></tr></thead>
+<tbody>
+<tr><td>Tariff rate</td><td><code>8528.72.00.00</code> — MFN 5.00%</td><td><code>CBSA-2026-01-01</code></td></tr>
+<tr><td>Tariff rate</td><td><code>8528.52.00.00</code> — MFN 0.00%</td><td><code>CBSA-2026-01-01</code></td></tr>
+<tr><td>Surtax <em>(removed by this option)</em></td><td><code>SOR/2024-TV-illustrative</code></td><td><code>CBSA-SURTAX-2024-10-01</code></td></tr>
+<tr><td>Ruling</td><td><code>CA-AR-2024-0117</code></td><td>—</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>What is in the box</h2>
+
+<div class="cards">
+  <a class="card" href="customs-primer.html">
+    <h4>Customs in 15 minutes →</h4>
+    <p>Tariff items, treatment columns, surtax, SIMA, GST. Written for programmers, no prior domain knowledge assumed.</p>
+  </a>
+  <a class="card" href="rules-engine.html">
+    <h4>The rules engine →</h4>
+    <p>Five modules, ~800 lines, Decimal only. Every figure in the product is produced here.</p>
+  </a>
+  <a class="card" href="rule-updates.html">
+    <h4>Rule updates →</h4>
+    <p>Feed it a customs notice; get dated, quoted, verifiable proposals that a person approves.</p>
+  </a>
+  <a class="card" href="knowledge-graph.html">
+    <h4>Knowledge graph →</h4>
+    <p>Not decoration. It is what turns "a cheaper code exists" into "a documented relationship supports this".</p>
+  </a>
+  <a class="card" href="data-model.html">
+    <h4>Data model →</h4>
+    <p>25 tables. Two ideas explain all of them: jurisdiction scoping and date versioning.</p>
+  </a>
+  <a class="card" href="api-reference.html">
+    <h4>API reference →</h4>
+    <p>49 endpoints, grouped by what you are trying to do.</p>
+  </a>
+</div>
+
+<h2>Shape of the codebase</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Area</th><th class="num">Lines</th><th>What lives there</th></tr></thead>
+<tbody>
+<tr><td><code>backend/app/rules/</code></td><td class="num">864</td><td>The trust boundary. Duty, tax, margin, confidence, gating.</td></tr>
+<tr><td><code>backend/app/rules_admin/</code></td><td class="num">1,163</td><td>The rule-update boundary. Validation, grounding, versions, activation.</td></tr>
+<tr><td><code>backend/app/pipeline/</code></td><td class="num">1,669</td><td>Parse → extract → retrieve → cost.</td></tr>
+<tr><td><code>backend/app/api/</code></td><td class="num">1,219</td><td>49 HTTP endpoints.</td></tr>
+<tr><td><code>backend/app/llm/</code></td><td class="num">849</td><td>Three pluggable providers; none returns a number.</td></tr>
+<tr><td><code>backend/tests/</code></td><td class="num">711</td><td>72 unit tests, no database required.</td></tr>
+<tr><td><code>db/init/</code></td><td class="num">1,240</td><td>Schema plus illustrative Canadian and US reference data.</td></tr>
+<tr><td><code>frontend/src/</code></td><td class="num">5,474</td><td>React SPA, no UI framework, no chart library.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout warn">
+  <span class="tag">Read this before believing any number</span>
+  Every tariff item, rate, treatment, surtax order, SIMA finding, tax rate and ruling in this
+  system is <b>fabricated</b>. They are internally consistent so the arithmetic can be exercised
+  end to end, and the <em>structure</em> mirrors the real systems — but none of it is real CBSA or
+  CBP data. Nothing here is filing-grade.
+</div>
+
+<h2>How to read these docs</h2>
+
+<ul class="steps">
+  <li>
+    <strong>If you want to run it</strong>
+    Go to <a href="getting-started.html">Getting started</a>. Ten minutes, mostly waiting for Docker.
+  </li>
+  <li>
+    <strong>If customs is new to you</strong>
+    Read <a href="customs-primer.html">Customs in 15 minutes</a> first. The rest of the docs assume
+    it, and it is genuinely the hard part — the code is ordinary once the domain makes sense.
+  </li>
+  <li>
+    <strong>If you are here to change something</strong>
+    <a href="architecture.html">Architecture</a> for the map, then the module page for the thing you
+    are touching, then <a href="gotchas.html">Gotchas</a> before you spend an afternoon on a problem
+    someone already solved.
+  </li>
+  <li>
+    <strong>If you want to know why, not what</strong>
+    Look for the purple <b>Why it works this way</b> boxes. They are the parts that would be
+    expensive to rediscover.
+  </li>
+</ul>
+
+<p class="footnote">
+  Documentation generated from the codebase at commit <code>978d44b</code>. Line counts, endpoint
+  lists, table counts and the worked example above were all read from the running system rather
+  than written from memory.
+</p>
+
+</main>
+</body>
+</html>
