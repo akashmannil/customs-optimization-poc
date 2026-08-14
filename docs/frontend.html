@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frontend · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Surfaces</div>
+<h1>Frontend</h1>
+<p class="lede">
+  A React SPA in 5,474 lines with exactly two runtime dependencies: <code>react</code> and
+  <code>react-dom</code>. No router, no state library, no component library, no chart library, no
+  D3. Everything else is written, because at this scale writing it was less code than configuring
+  it.
+</p>
+
+<h2>Layout</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>File</th><th class="num">Lines</th><th>Role</th></tr></thead>
+<tbody>
+<tr><td><code>main.tsx</code></td><td class="num">17</td><td>Mount. Applies the theme before first paint.</td></tr>
+<tr><td><code>App.tsx</code></td><td class="num">243</td><td>Shell: header, tabs, the costing banner, the disclaimer.</td></tr>
+<tr><td><code>costing.tsx</code></td><td class="num">73</td><td>Jurisdiction + as-of date, app-wide.</td></tr>
+<tr><td><code>theme.tsx</code></td><td class="num">124</td><td>Three-state theme with a toggle.</td></tr>
+<tr><td><code>api.ts</code></td><td class="num">802</td><td>Typed client. Every response shape the backend produces.</td></tr>
+<tr><td><code>format.ts</code></td><td class="num">108</td><td>Money, rates, percentages, dates, and the label maps.</td></tr>
+<tr><td><code>styles.css</code></td><td class="num">978</td><td>The design system. Tokens, motion, every component class.</td></tr>
+<tr><td><code>components/Workbench.tsx</code></td><td class="num">704</td><td>The what-if surface — the densest screen.</td></tr>
+<tr><td><code>components/RulesConsole.tsx</code></td><td class="num">858</td><td>Timeline, diff, ingest, review, guidance.</td></tr>
+<tr><td><code>components/GraphExplorer.tsx</code></td><td class="num">594</td><td>Force layout, node toggles, batch impact.</td></tr>
+<tr><td><code>components/Dashboard.tsx</code></td><td class="num">244</td><td>Per-currency portfolio view.</td></tr>
+<tr><td><code>components/Upload.tsx</code></td><td class="num">196</td><td>Ingest plus the assumptions report.</td></tr>
+<tr><td><code>components/Recommendations.tsx</code></td><td class="num">132</td><td>Shared table, used in three places.</td></tr>
+<tr><td><code>components/Provenance.tsx</code></td><td class="num">109</td><td>Source attribution on the figures themselves.</td></tr>
+<tr><td><code>components/Products.tsx</code>, <code>Plans.tsx</code>, <code>ReviewQueue.tsx</code></td><td class="num">292</td><td>List surfaces.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h2>Costing basis — one context, app-wide</h2>
+
+<p>
+  Which tariff schedule applies and which edition of the rules is in force are app-wide facts, not
+  per-screen ones.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/costing.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+/**
+ * Costing basis: which tariff schedule applies, and which edition of the rules
+ * was in force.
+ *
+ * These are app-wide facts rather than per-screen ones. Holding them in one
+ * place means no screen can show today's rates beside last year's figures, and
+ * the header can state the basis once, plainly.
+ *
+ * This lives outside App.tsx deliberately: every view consumes it, and having
+ * views import from the component that renders them would be a module cycle
+ * that only works by accident of evaluation order.
+ */
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why not in App.tsx?</span>
+  The context started there. <code>App.tsx</code> imports <code>Dashboard</code>;
+  <code>Dashboard</code> imports <code>useCosting</code> from <code>App</code>. That is a module
+  cycle. It happens to work — ES module live bindings mean the hook is resolved by the time a
+  component renders — but it works <em>by accident of evaluation order</em>, and a reordering of
+  imports or a change in bundler behaviour could break it in a way that is very hard to diagnose.
+  Extracting the context into its own module removes the cycle entirely.
+</div>
+
+<p>
+  Every data fetch depends on it, so changing either control re-fetches everything automatically:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Dashboard.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+const { asOf } = useCosting();
+
+useEffect(() =&gt; {
+  setD(null);                        // clear first — show a skeleton, not stale figures
+  api.dashboard(asOf, currency ?? undefined)
+     .then((data) =&gt; { setD(data); if (!currency) setCurrency(data.currency); })
+     .catch((e) =&gt; setErr(String(e)));
+}, [asOf, currency]);
+</code></pre>
+</figure>
+
+<p>
+  And the shell keys the whole view on the basis, so React remounts rather than reconciling —
+  which guarantees no component can keep a figure computed under a different date:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/App.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+&lt;div className="view" key={`${tab}-${asOf}-${jurisdiction}`}&gt;
+  {tab === "dashboard" &amp;&amp; &lt;Dashboard /&gt;}
+  ...
+&lt;/div&gt;
+</code></pre>
+</figure>
+
+<p>Costing against a historical date is stated, not implied:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/App.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+{historical &amp;&amp; (
+  &lt;div className="notice"&gt;
+    Costing against the rules in force on &lt;b&gt;{asOf}&lt;/b&gt;. Figures below are what an
+    entry accounted for on that date would have attracted — not today's rates.
+  &lt;/div&gt;
+)}
+</code></pre>
+</figure>
+
+<h2>Theme — three states, not two</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/theme.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+/**
+ * Three states, not two: `system` follows the OS and is the default, while
+ * `light` and `dark` are explicit choices that override it. Only an explicit
+ * choice writes `data-theme` onto &lt;html&gt;; in system mode the attribute is
+ * removed entirely so the `prefers-color-scheme` rules in styles.css apply.
+ * That is what lets someone on a dark OS deliberately pick light and have it
+ * stick.
+ */
+function apply(theme: Theme) {
+  const root = document.documentElement;
+  if (theme === "system") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", theme);
+}
+</code></pre>
+</figure>
+
+<p>The CSS side has to cooperate. Note the <code>:not()</code> guard:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/styles.css</span><span class="lang">css</span></figcaption>
+<pre><code class="lang-css">
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #000000;
+    --ink: #f5f5f7;
+    ...
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg: #000000;
+  ...
+}
+</code></pre>
+</figure>
+
+<p>
+  Without <code>:not([data-theme="light"])</code>, a user on a dark OS who explicitly picks light
+  would still get dark tokens from the media query — the toggle would appear broken in exactly one
+  direction, which is the kind of bug that gets reported as "sometimes it doesn't work".
+</p>
+
+<h3>No flash of the wrong theme</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/main.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+// Apply the stored theme before the first paint, so a dark-mode user never sees
+// a white flash on load.
+primeTheme();
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  &lt;React.StrictMode&gt;
+    &lt;ThemeProvider&gt;
+      &lt;App /&gt;
+    &lt;/ThemeProvider&gt;
+  &lt;/React.StrictMode&gt;,
+);
+</code></pre>
+</figure>
+
+<p>
+  The theme is also <em>resolved</em>, not just applied, because SVG charts need real colour values
+  rather than CSS variables:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Workbench.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+const { resolved } = useTheme();
+const muted  = resolved === "dark" ? "#86868b" : "#6e6e73";
+const accent = resolved === "dark" ? "#2997ff" : "#0071e3";
+const green  = resolved === "dark" ? "#4ade80" : "#087443";
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag">Why <code>resolved</code> exists at all</span>
+  In <code>system</code> mode the theme is neither "light" nor "dark" as far as the app is
+  concerned — it is whatever the OS says. The provider watches the media query so components that
+  genuinely need a concrete colour can ask for one, while everything else uses tokens and never
+  cares.
+</div>
+
+<h2>The design system</h2>
+
+<p>
+  978 lines of CSS, organised around three ideas stated at the top of the file:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/styles.css</span><span class="lang">css</span></figcaption>
+<pre><code class="lang-css">
+/* 1. Typography does the hierarchy. One family, a tight modular scale, and
+      negative tracking that grows with size. Weight and size separate levels;
+      borders and boxes are used sparingly.
+
+   2. Motion is short, eased, and never blocks. Transitions run on a single
+      easing curve at two durations, entrances are staggered by a few tens of
+      milliseconds, and everything collapses to nothing under
+      `prefers-reduced-motion`.
+
+   3. Theme is a token swap. Every colour is a custom property defined on
+      `:root`; dark mode redefines the same names. Nothing in a component knows
+      which theme it is in. */
+</code></pre>
+</figure>
+
+<h3>Typography</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/styles.css</span><span class="lang">css</span></figcaption>
+<pre><code class="lang-css">
+--font: "SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont,
+  "Inter", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+
+body { font-size: 15px; line-height: 1.47059; letter-spacing: -0.012em; }
+
+/* Tracking tightens as size grows — the single most Apple-ish typographic move. */
+h1 { font-size: 28px; letter-spacing: -0.03em; }
+h2 { font-size: 20px; letter-spacing: -0.025em; }
+h3 { font-size: 16px; letter-spacing: -0.018em; }
+</code></pre>
+</figure>
+
+<p>
+  <code>1.47059</code> is not a typo — it is 25/17, Apple's own body ratio. The negative tracking
+  that increases with size is what makes large headings read as designed rather than merely big.
+</p>
+
+<h3>Motion</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/styles.css</span><span class="lang">css</span></figcaption>
+<pre><code class="lang-css">
+/* One curve, two speeds. Everything that moves uses these. */
+--ease: cubic-bezier(0.4, 0, 0.22, 1);
+--ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+--fast: 180ms;
+--slow: 400ms;
+
+/* Staggered entrance: children arrive a beat apart instead of all at once. */
+.stagger > *:nth-child(1) { animation-delay: 0ms; }
+.stagger > *:nth-child(2) { animation-delay: 45ms; }
+.stagger > *:nth-child(3) { animation-delay: 90ms; }
+</code></pre>
+</figure>
+
+<div class="callout good">
+  <span class="tag">Motion collapses completely</span>
+  <code>prefers-reduced-motion</code> is honoured with <code>!important</code> across every
+  animation and transition. A page that animates when someone has asked it not to is a bug, not a
+  flourish — and for a user with vestibular sensitivity it is a real accessibility failure, not a
+  preference.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/styles.css</span><span class="lang">css</span></figcaption>
+<pre><code class="lang-css">
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+</code></pre>
+</figure>
+
+<h2>Provenance — sources on the figures</h2>
+
+<p>
+  Every dollar figure the rules engine produces carries the rows it came from.
+  <code>Cited</code> wraps the figure and shows them on hover or focus.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Recommendations.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+&lt;td className="num pos" style={{ fontWeight: 600 }}&gt;
+  &lt;Cited sources={r.provenance}&gt;{money(r.saving, r.currency)}&lt;/Cited&gt;
+&lt;/td&gt;
+</code></pre>
+</figure>
+
+<p>The tooltip is positioned <code>fixed</code> and flipped away from viewport edges:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Provenance.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+const show = useCallback(() =&gt; {
+  const r = ref.current?.getBoundingClientRect();
+  if (!r) return;
+  const width = 380;
+  // Flip away from the right edge; tables scroll horizontally and a tooltip
+  // clipped off-screen is worse than no tooltip.
+  const x = Math.min(Math.max(12, r.left), window.innerWidth - width - 12);
+  const below = r.bottom + 8;
+  const y = below + 240 &gt; window.innerHeight ? Math.max(12, r.top - 248) : below;
+  setPos({ x, y });
+}, []);
+</code></pre>
+</figure>
+
+<p>
+  <code>position: fixed</code> rather than <code>absolute</code> is deliberate: these live inside
+  tables with <code>overflow-x: auto</code>, and an absolutely-positioned tooltip would be clipped
+  by the scroll container. It also degrades gracefully — with no sources it renders the children
+  unchanged, with no wrapper at all.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Provenance.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+if (!sources?.length) return &lt;&gt;{children}&lt;/&gt;;
+</code></pre>
+</figure>
+
+<h2>The workbench</h2>
+
+<p>
+  The densest screen. Constraints on the left, a live baseline strip, two charts, and an option
+  table. Every change recomputes server-side.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Workbench.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+/**
+ * Every keystroke recomputes the whole option set server-side. That is
+ * affordable because the recomputation is pure rules-engine arithmetic — no
+ * model call, no writes — and it is *necessary* because the alternative is
+ * approximating in the browser, which is how a demo figure and a filed figure
+ * end up disagreeing.
+ */
+</code></pre>
+</figure>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Workbench.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+// Debounced live recomputation on any constraint change.
+const recompute = useCallback(() =&gt; {
+  if (!Object.keys(overrides).length) return;
+  setBusy(true);
+  api.whatIf(productId, overrides, share, levers, asOf)
+     .then((r) =&gt; { setResult(r); setErr(null); })
+     .catch((e) =&gt; setErr(String(e instanceof Error ? e.message : e)))
+     .finally(() =&gt; setBusy(false));
+}, [productId, overrides, share, levers, asOf]);
+
+useEffect(() =&gt; {
+  window.clearTimeout(timer.current);
+  timer.current = window.setTimeout(recompute, 280);
+  return () =&gt; window.clearTimeout(timer.current);
+}, [recompute]);
+</code></pre>
+</figure>
+
+<p>
+  The <code>useCallback</code> identity <em>is</em> the dependency. Any change to a constraint
+  produces a new callback, which retriggers the effect, which clears the old timer and starts a
+  new one. Deriving the debounce from identity rather than listing every field means adding a
+  constraint requires no change here.
+</p>
+
+<h3>Charts are SVG, not a library</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Workbench.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+const max = Math.max(1, ...items.map((i) =&gt; Math.abs(i.value)));
+...
+const w = Math.max(2, (Math.abs(it.value) / max) * (W - LABEL_W - 92));
+const fill = it.baseline ? muted : it.selected ? green : accent;
+</code></pre>
+</figure>
+
+<p>
+  <code>Math.max(1, …)</code> guards the divide-by-zero when every value is zero.
+  <code>Math.max(2, …)</code> keeps a zero-value bar visible as a stub rather than vanishing —
+  a bar that disappears reads as missing data rather than as zero.
+</p>
+
+<h2>Formatting — where a real bug lived</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/format.ts</span><span class="lang">ts</span></figcaption>
+<pre><code class="lang-ts">
+/**
+ * Currency display is deliberately NOT `narrowSymbol`. In en-CA that renders
+ * both CAD and USD as a bare "$", which is precisely the confusion the
+ * per-currency totals exist to prevent. The default display keeps the local
+ * currency clean ("$18,750") and marks the foreign one ("US$18,750").
+ */
+export const money = (v, ccy = "CAD", decimals = 0) =&gt;
+  v == null ? "—" : new Intl.NumberFormat("en-CA", {
+    style: "currency", currency: ccy,
+    minimumFractionDigits: decimals, maximumFractionDigits: decimals,
+  }).format(Number(v));
+</code></pre>
+</figure>
+
+<div class="callout danger">
+  <span class="tag">Found by a render test, not by looking</span>
+  <code>currencyDisplay: "narrowSymbol"</code> looked like an improvement — cleaner output. In
+  <code>en-CA</code> it renders <b>CAD and USD identically as <code>$</code></b>. In an app whose
+  dashboard explicitly refuses to add the two currencies together, showing both as a bare
+  <code>$</code> defeats the entire safeguard. The default display marks the foreign currency and
+  leaves the local one clean.
+</div>
+
+<p>Rates get their own formatter, because trailing zeros read badly on a duty rate:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/format.ts</span><span class="lang">ts</span></figcaption>
+<pre><code class="lang-ts">
+/** Duty rates read better without trailing zeros: 6.5% not 6.50%. */
+export const rate = (v: number | string | null | undefined) =&gt; {
+  if (v == null) return "—";
+  const n = Number(v) * 100;
+  return `${n % 1 === 0 ? n.toFixed(0) : n.toFixed(2).replace(/0$/, "")}%`;
+};
+</code></pre>
+</figure>
+
+<h2>The API client</h2>
+
+<p>
+  802 lines, mostly interfaces. Every response shape the backend produces is typed, so a change to
+  a Python response model that the TypeScript does not know about fails at
+  <code>tsc --noEmit</code> rather than at runtime.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/api.ts</span><span class="lang">ts</span></figcaption>
+<pre><code class="lang-ts">
+// Two parameters run through almost everything: `jurisdiction` (which tariff
+// schedule applies) and `as_of` (which edition of the rules was in force). They
+// are threaded here rather than defaulted per-call so a screen can never end up
+// showing today's rates next to last year's figures.
+
+function qs(params: Record&lt;string, string | number | boolean | null | undefined&gt;) {
+  const entries = Object.entries(params)
+    .filter(([, v]) =&gt; v !== null &amp;&amp; v !== undefined &amp;&amp; v !== "");
+  return entries.length
+    ? `?${new URLSearchParams(entries.map(([k, v]) =&gt; [k, String(v)]))}`
+    : "";
+}
+</code></pre>
+</figure>
+
+<p>
+  Filtering empties means an omitted parameter is genuinely omitted rather than sent as
+  <code>as_of=undefined</code>, which the backend would reject as a malformed date.
+</p>
+
+<h2>Loading, empty and error states</h2>
+
+<p>
+  Skeletons rather than spinners, so layout does not jump when data arrives:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Dashboard.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+if (!d) {
+  return (
+    &lt;div className="cards"&gt;
+      {[0, 1, 2, 3].map((i) =&gt; (
+        &lt;div className="card" key={i}&gt;
+          &lt;div className="skeleton" style={{ width: 110 }} /&gt;
+          &lt;div className="skeleton" style={{ height: 30, marginTop: 12 }} /&gt;
+        &lt;/div&gt;
+      ))}
+    &lt;/div&gt;
+  );
+}
+</code></pre>
+</figure>
+
+<p>
+  Empty states say what to do next rather than just reporting emptiness:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/src/components/Workbench.tsx</span><span class="lang">tsx</span></figcaption>
+<pre><code class="lang-tsx">
+&lt;p className="empty"&gt;
+  No saving under the current constraints. Try another origin, assert a re-export
+  share to open the relief programmes, or enable more levers.
+&lt;/p&gt;
+</code></pre>
+</figure>
+
+<h2>Building and checking</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">frontend/</span><span class="lang">bash</span></figcaption>
+<pre><code class="lang-bash">
+npm run dev      # Vite, port 5173, proxies /api to :8000
+npm run build    # tsc --noEmit && vite build — use this as the typecheck
+</code></pre>
+</figure>
+
+<p>
+  There is no test runner in the frontend. Type checking plus a production build catches most
+  structural problems; the currency bug above was found by an ad-hoc server-side render pass over
+  the components with fixtures, which is a reasonable thing to reach for again when touching
+  formatting or table rendering.
+</p>
+
+<div class="callout warn">
+  <span class="tag">Known gap</span>
+  There is no automated frontend test suite and no visual regression check. For a POC that is a
+  defensible trade — the risk sits in presentation rather than in figures, because the figures are
+  all computed server-side. It would be the first thing to add if this became a product.
+</div>
+
+<h2>Conventions</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Rule</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Costing basis lives in <code>costing.tsx</code>, never <code>App.tsx</code></td><td>Avoids a module cycle that only works by accident.</td></tr>
+<tr><td>Every colour is a token</td><td>No component knows which theme it is in.</td></tr>
+<tr><td>Motion collapses under <code>prefers-reduced-motion</code></td><td>Accessibility, not preference.</td></tr>
+<tr><td>Figures from the rules engine carry provenance</td><td>"Where did this come from" is answered in place.</td></tr>
+<tr><td>No arithmetic in the browser</td><td>A second implementation is a second implementation that can disagree.</td></tr>
+<tr><td>Money is formatted with the row's own currency</td><td>CAD and USD are never conflated.</td></tr>
+<tr><td>Empty states say what to do next</td><td>"No results" is a dead end; "try X" is not.</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

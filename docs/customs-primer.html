@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Customs in 15 minutes · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Start here</div>
+<h1>Customs in 15 minutes</h1>
+<p class="lede">
+  The domain, for programmers. You do not need any of this to read the code, but you need it to
+  understand why the code is shaped the way it is. Everything here is general customs practice —
+  no part of it is specific to this codebase.
+</p>
+
+<h2>The basic transaction</h2>
+
+<p>
+  A company in Canada buys 500 monitors from a factory in China. The goods arrive at the border.
+  Before they can be released, someone — usually a licensed <b>customs broker</b> acting for the
+  importer — files a declaration that answers three questions:
+</p>
+
+<dl class="defs">
+  <dt>What is it?</dt>
+  <dd>
+    Expressed as a <b>tariff item</b>: a numeric code from the country's tariff schedule. Not a
+    description, a code. <code>8528.52.00.00</code>.
+  </dd>
+  <dt>Where is it from?</dt>
+  <dd>
+    The <b>country of origin</b> — where the goods were made or substantially transformed, which
+    is often <em>not</em> where they were shipped from.
+  </dd>
+  <dt>What is it worth?</dt>
+  <dd>
+    The <b>value for duty</b>. Usually the price paid, with specific adjustments.
+  </dd>
+</dl>
+
+<p>
+  Those three answers determine the money. Get any of them wrong and the amount is wrong — and
+  the declaration is a legal statement, so "wrong" has consequences years later when the agency
+  re-assesses.
+</p>
+
+<h2>Tariff items: the code</h2>
+
+<p>
+  Every traded good has a code in the <b>Harmonized System</b>, an international catalogue
+  maintained by the World Customs Organization. The first six digits are the same worldwide.
+  Countries add their own digits after that.
+</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 700 190" role="img" aria-label="Anatomy of the tariff item 8528.52.00.00">
+    <text x="30" y="52" font-size="30" font-family="ui-monospace, monospace" font-weight="600" fill="var(--ink)">8528</text>
+    <text x="112" y="52" font-size="30" font-family="ui-monospace, monospace" fill="var(--muted)">.</text>
+    <text x="126" y="52" font-size="30" font-family="ui-monospace, monospace" font-weight="600" fill="var(--ink)">52</text>
+    <text x="170" y="52" font-size="30" font-family="ui-monospace, monospace" fill="var(--muted)">.</text>
+    <text x="184" y="52" font-size="30" font-family="ui-monospace, monospace" font-weight="600" fill="var(--ink)">00</text>
+    <text x="228" y="52" font-size="30" font-family="ui-monospace, monospace" fill="var(--muted)">.</text>
+    <text x="242" y="52" font-size="30" font-family="ui-monospace, monospace" font-weight="600" fill="var(--ink)">00</text>
+
+    <line x1="30" y1="66" x2="105" y2="66" stroke="var(--accent)" stroke-width="2"/>
+    <line x1="126" y1="66" x2="163" y2="66" stroke="var(--violet)" stroke-width="2"/>
+    <line x1="184" y1="66" x2="221" y2="66" stroke="var(--green)" stroke-width="2"/>
+    <line x1="242" y1="66" x2="279" y2="66" stroke="var(--amber)" stroke-width="2"/>
+
+    <text x="320" y="30" font-size="13" font-weight="600" fill="var(--accent)">85 28 — heading</text>
+    <text x="320" y="47" font-size="12" fill="var(--ink-secondary)">Chapter 85 (electrical machinery), heading 28 (monitors, projectors, TVs)</text>
+    <text x="320" y="72" font-size="13" font-weight="600" fill="var(--violet)">52 — subheading</text>
+    <text x="320" y="89" font-size="12" fill="var(--ink-secondary)">Monitors for use with a computer. International to here.</text>
+    <text x="320" y="114" font-size="13" font-weight="600" fill="var(--green)">00 — national tariff item</text>
+    <text x="320" y="131" font-size="12" fill="var(--ink-secondary)">Canada's own breakout. This is what carries the rate.</text>
+    <text x="320" y="156" font-size="13" font-weight="600" fill="var(--amber)">00 — statistical suffix</text>
+    <text x="320" y="173" font-size="12" fill="var(--ink-secondary)">For trade statistics. No effect on duty.</text>
+  </svg>
+  <figcaption>
+    Both Canada and the US use ten digits, but the last four differ between them — which is why
+    the same eight digits can mean different things and carry different rates in each country.
+    In this codebase that is the reason every tariff row is keyed by jurisdiction.
+  </figcaption>
+</figure>
+
+<h3>Why classification is genuinely hard</h3>
+
+<p>
+  Our monitor could plausibly be classified two ways, and the difference is thousands of dollars:
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Tariff item</th><th>Description</th><th class="num">Canadian MFN rate</th></tr></thead>
+<tbody>
+<tr><td><code>8528.72.00.00</code></td><td>Reception apparatus for television, colour</td><td class="num">5%</td></tr>
+<tr><td><code>8528.52.00.00</code></td><td>Monitors designed for use with a computer</td><td class="num">Free</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  Which one applies turns on a physical fact: <b>does it have a television tuner?</b> If not, and
+  it is principally used with a computer, it is a monitor. The importer's own staff, filling in a
+  spreadsheet under time pressure, may well have picked the first one because "it's a screen".
+  That is the everyday error this system exists to catch — not fraud, just a defensible-looking
+  wrong answer nobody had time to re-check.
+</p>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> How classification disputes are actually decided</summary>
+  <div class="body">
+    <p>
+      There is a formal hierarchy called the <b>General Interpretative Rules</b>, applied in order.
+      The one that matters most here is <b>Rule 3(a)</b>: when two headings could apply, the one
+      giving the <em>most specific description</em> wins over the more general one.
+    </p>
+    <p>
+      That is the reasoning behind the plastics example in the seed data. Plates and bowls could
+      be described as "other articles of plastics" (<code>3926.90.99.90</code>, a catch-all
+      "basket" provision) or as "tableware and kitchenware of plastics"
+      (<code>3924.10.00.90</code>). Rule 3(a) says the specific provision wins. The basket
+      provision carries 6.5% duty; the specific one is free.
+    </p>
+    <p>
+      Because these disputes recur, agencies publish <b>rulings</b>: written determinations on
+      specific goods that others can cite. An importer can also request an <b>advance ruling</b>
+      before importing. A recommendation backed by a ruling is far stronger than one backed by
+      an argument, which is exactly why <code>engine.confidence_score</code> adds 0.20 for one.
+    </p>
+  </div>
+</details>
+
+<h2>Tariff treatments: the columns</h2>
+
+<p>
+  A tariff item does not have <em>a</em> rate. It has a rate <b>per treatment column</b>. Which
+  column applies depends on the country of origin and whether the importer can prove it.
+</p>
+
+<p>
+  This is the single most important structural idea in the Canadian tariff, and it is where the
+  codebase's data model comes from. A real page of the tariff looks roughly like this:
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Tariff item</th><th>MFN</th><th>GPT</th><th>UST</th><th>CPTPT</th><th>CEUT</th></tr></thead>
+<tbody>
+<tr><td><code>6403.99.90.00</code> footwear</td><td class="num">18%</td><td class="num">16%</td><td class="num">Free</td><td class="num">7.2%</td><td class="num">—</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  Same goods, five different answers. Which one you get depends entirely on origin:
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Code</th><th>Treatment</th><th>Who qualifies</th><th>What you must hold</th></tr></thead>
+<tbody>
+<tr><td><code>MFN</code></td><td>Most-Favoured-Nation</td><td>Any WTO member — the default</td><td>Nothing special</td></tr>
+<tr><td><code>GPT</code></td><td>General Preferential Tariff</td><td>Developing countries on Canada's list</td><td>Exporter statement of origin</td></tr>
+<tr><td><code>LDCT</code></td><td>Least Developed Country Tariff</td><td>Least-developed beneficiaries</td><td>Exporter statement of origin</td></tr>
+<tr><td><code>UST</code> / <code>MXT</code></td><td>United States / Mexico Tariff</td><td>US and Mexican origin, under CUSMA</td><td>CUSMA certification of origin</td></tr>
+<tr><td><code>CPTPT</code></td><td>CPTPP Tariff</td><td>Japan, Vietnam, Australia, NZ, Chile…</td><td>Certification of origin</td></tr>
+<tr><td><code>CEUT</code></td><td>Canada–EU Tariff (CETA)</td><td>EU member states</td><td>Origin declaration on the invoice</td></tr>
+<tr><td><code>UKT</code></td><td>United Kingdom Tariff</td><td>UK origin</td><td>Origin declaration on the invoice</td></tr>
+<tr><td><code>GT</code></td><td>General Tariff</td><td>Countries entitled to nothing else</td><td>—</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout">
+  <span class="tag">The everyday saving</span>
+  A shipment from Vietnam entered at MFN 18% when it qualified for CPTPP at 7.2% has overpaid by
+  more than half. This happens constantly, because claiming the better column requires
+  <em>paperwork the importer may not have chased</em> — so the default is to file at MFN and move
+  on. Finding these is one of the two levers this system computes automatically.
+</div>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> Why "eligible" and "entitled" are different words</summary>
+  <div class="body">
+    <p>
+      A treatment claim has two independent conditions, and confusing them is a classic error:
+    </p>
+    <ol>
+      <li><b>The goods must originate</b> in a qualifying country under that agreement's rules of
+        origin — which are far stricter than "shipped from there". A Vietnamese factory
+        assembling entirely Chinese components may not produce a good that <em>originates</em> in
+        Vietnam.</li>
+      <li><b>The importer must hold the proof</b> at the time of the claim, and be able to produce
+        it on audit years later.</li>
+    </ol>
+    <p>
+      This is why the codebase separates <code>eligibility_confirmed</code> (the origin country is
+      on the treatment's list, which the database knows) from <code>requires_origin_proof</code>
+      (a certificate must exist, which the database cannot know). The second one costs 0.05 of
+      confidence, because the rate is certain and the paperwork is not.
+    </p>
+  </div>
+</details>
+
+<h2>Additional measures: where the real money is</h2>
+
+<p>
+  Now the part that surprises people. On top of the tariff-schedule rate, a country can impose
+  <b>additional duties</b> targeted at specific goods from specific countries. These are separate
+  legal instruments, they stack on the base rate, and they are frequently much larger than it.
+</p>
+
+<div class="cards">
+  <div class="card">
+    <h4>Surtax orders</h4>
+    <p>Trade-policy measures made by order-in-council. Canada's 2024 orders put <b>100%</b> on Chinese electric vehicles and <b>25%</b> on Chinese steel and aluminium.</p>
+  </div>
+  <div class="card">
+    <h4>SIMA duties</h4>
+    <p>Under the <em>Special Import Measures Act</em>. <b>Anti-dumping</b> duty offsets goods sold below home-market price; <b>countervailing</b> duty offsets foreign subsidies. Often 30–70%.</p>
+  </div>
+  <div class="card">
+    <h4>Section 301 (US)</h4>
+    <p>The US equivalent: additional ad-valorem duties on lists of Chinese-origin goods. Same shape, different statute.</p>
+  </div>
+</div>
+
+<h3>Two properties that drive the whole design</h3>
+
+<p><b>1. A preferential treatment does not remove a measure.</b></p>
+
+<p>
+  If a good qualifies for a free treatment column <em>and</em> is covered by a surtax order, the
+  importer pays zero base rate and the full surtax. Claiming the preference is still worth doing,
+  but it only saves the base rate. Software that models a preference as "rate becomes zero" will
+  over-promise, badly.
+</p>
+
+<div class="formula">
+<span class="lbl">MFN + surtax</span>  = 5% + 7.5% = 12.5%<br>
+<span class="lbl">UST + surtax</span>  = 0% + 7.5% =  <em>7.5%</em>   <span class="lbl">← preference saved 5 points, not 12.5</span>
+</div>
+
+<p><b>2. Measures are scoped by HS prefix, so reclassifying can escape them entirely.</b></p>
+
+<p>
+  A surtax order names the goods it covers, usually by a prefix like <code>8528.72</code> or a
+  whole chapter like <code>72</code>. Move the good to a correct item <em>outside</em> that
+  prefix and the order simply does not reach it.
+</p>
+
+<div class="formula">
+<span class="lbl">8528.72.00.00</span>  5% base + 7.5% surtax  = 12.5%  → <em>18,750.00</em><br>
+<span class="lbl">8528.52.00.00</span>  0% base + no surtax     =    0%  → <em>0.00</em><br>
+<span class="lbl">                                        saving</span>  = <em>18,750.00</em>
+</div>
+
+<div class="callout why">
+  <span class="tag">Why it works this way</span>
+  This is why <code>rules/duty.py</code> keeps the schedule rate and each measure as separate
+  costed lines instead of adding them into one effective rate. Folding them together loses the
+  information needed to answer "which of these does this option actually remove?" — and that
+  question is where most of the money is. See <a href="rules-engine.html">The rules engine</a>.
+</div>
+
+<h2>Tax at the border</h2>
+
+<p>
+  Duty is not the end of it. Canada charges <b>GST</b> (5%) or, in harmonized provinces,
+  <b>HST</b> (13–15%) on imported goods. The base is not the value of the goods — it is the
+  <b>duty-paid value</b>:
+</p>
+
+<div class="formula">
+<span class="lbl">duty-paid value</span> = value for duty + duty + surtax + SIMA<br>
+<span class="lbl">GST / HST</span>       = duty-paid value × rate
+</div>
+
+<p>
+  So duty compounds: every dollar of duty saved also removes 13 cents of Ontario HST from the
+  cheque. But — and this is the nuance most software gets wrong — <b>that HST is not a cost</b>.
+</p>
+
+<div class="callout good">
+  <span class="tag">Recoverable versus real</span>
+  A GST-registered business claims the GST/HST it paid at the border back as an <b>input tax
+  credit</b>. The money goes out at release and comes back at the next filing. It is
+  <em>working capital</em>, not cost of goods. Putting it into landed cost overstates COGS and
+  understates margin — so this system keeps it out, and reports it separately as
+  <code>tax_float</code>.
+</div>
+
+<p>
+  Provincial sales tax collected at the border (BC, Saskatchewan, Manitoba) generally is
+  <em>not</em> recoverable, so that genuinely is a cost and does belong in landed cost. One rate
+  table, two behaviours, and the distinction is a boolean column.
+</p>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> Why HST replaces GST instead of stacking</summary>
+  <div class="body">
+    <p>
+      In a harmonized province, the provincial and federal sales taxes were merged into a single
+      13–15% HST. It is not 5% GST plus 8% provincial; it is one 13% tax. Charging both would
+      double-charge the federal portion.
+    </p>
+    <p>
+      In a non-harmonized province you really do get both: 5% federal GST plus, where applicable,
+      a separate provincial tax. That single structural rule is the only logic in
+      <code>rules/tax.py</code> that is not plain arithmetic:
+    </p>
+    <figure class="code">
+      <figcaption><span class="grow">backend/app/rules/tax.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+has_hst = any(r["kind"] == "hst" for r in regional)
+if has_hst:
+    # Harmonized province: the HST row replaces the federal GST row. Any
+    # non-GST federal fee (US MPF/HMF style) still applies.
+    federal = [r for r in federal if r["kind"] != "gst"]
+return federal + regional
+</code></pre>
+    </figure>
+  </div>
+</details>
+
+<h2>Relief programmes</h2>
+
+<p>
+  Beyond paying less, an importer can sometimes <b>get duty back</b> or <b>pay it later</b>.
+  These are programmes with licences and paperwork, not calculations, which is why this system
+  computes them but never auto-approves them.
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Programme</th><th>Where</th><th>What it does</th></tr></thead>
+<tbody>
+<tr>
+  <td><b>Duties Relief</b></td><td><span class="badge ca">CA</span></td>
+  <td>Import duty- and surtax-free if the goods will be re-exported. Requires a licence and audited inventory control.</td>
+</tr>
+<tr>
+  <td><b>Drawback</b></td><td><span class="badge ca">CA</span> <span class="badge us">US</span></td>
+  <td>Refund of duty already paid on goods later exported. Canada refunds 100%; the US refunds 99%.</td>
+</tr>
+<tr>
+  <td><b>Bonded warehouse / FTZ</b></td><td><span class="badge ca">CA</span> <span class="badge us">US</span></td>
+  <td><em>Defers</em> duty until goods leave for domestic sale. Does not reduce it.</td>
+</tr>
+<tr>
+  <td><b>Remission</b></td><td><span class="badge ca">CA</span></td>
+  <td>Where a surtax order has a remission framework, an importer may apply for relief on specific goods.</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout warn">
+  <span class="tag">Deferral is not saving</span>
+  A bonded warehouse does not make duty smaller — it makes it later. Reporting the deferred duty
+  as a "saving" would inflate the number by an order of magnitude. The honest value is the
+  financing cost of the money you did not have to tie up:
+  <br><br>
+  <code>benefit = duty × cost_of_capital × days ÷ 365</code>
+  <br><br>
+  On the steel line in the seed data, that is the difference between claiming <b>$200,408</b> and
+  correctly reporting <b>$3,953</b>.
+</div>
+
+<h2>Value for duty</h2>
+
+<p>
+  The third input. Usually the <b>transaction value</b> — the price actually paid — with
+  adjustments. Two jurisdiction differences matter enough to be encoded in the lever catalog:
+</p>
+
+<ul>
+  <li>
+    <b>The US permits "first sale" valuation.</b> In a factory → middleman → importer chain, the
+    US may allow declaring the <em>earlier, lower</em> factory price.
+  </li>
+  <li>
+    <b>Canada does not.</b> Canadian value for duty is based on the last sale to a purchaser in
+    Canada. The lever does not exist here.
+  </li>
+</ul>
+
+<div class="callout why">
+  <span class="tag">Why it works this way</span>
+  Suggesting first-sale valuation to a Canadian importer is worse than suggesting nothing: it
+  wastes a broker's time and damages trust in every other suggestion. So levers carry the
+  jurisdictions they exist in, and the catalog filters before anything is offered. See
+  <code>rules/levers.py</code>.
+</div>
+
+<h2>Rules change — and dates are load-bearing</h2>
+
+<p>
+  The tariff is republished annually. Surtax orders arrive by order-in-council with a few days'
+  notice. SIMA findings come into force on the date of the tribunal's decision. Beneficiary lists
+  change.
+</p>
+
+<p>
+  So "what is the duty on this?" is an incomplete question. The complete one is <b>"what was the
+  duty on this, on the date the goods were accounted for?"</b> When an entry filed eighteen
+  months ago is re-assessed, it must be re-costed at the rates that were in force <em>then</em>,
+  not now.
+</p>
+
+<div class="callout">
+  <span class="tag">The consequence for the code</span>
+  Every rate-bearing row carries <code>[effective_from, effective_to)</code> and nothing is ever
+  updated in place. A rate change closes the old row and opens a new one. Any historical figure
+  stays reproducible because the row that produced it still exists. This is the reason for half
+  the complexity in the data model — see <a href="data-model.html">Data model</a>.
+</div>
+
+<h2>The vocabulary, condensed</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Term</th><th>Means</th></tr></thead>
+<tbody>
+<tr><td><b>Tariff item</b></td><td>The 10-digit code that identifies the goods and carries the rate.</td></tr>
+<tr><td><b>Tariff treatment</b></td><td>Which rate column applies, based on origin. MFN is the default.</td></tr>
+<tr><td><b>Value for duty</b></td><td>The declared value the rate is applied to.</td></tr>
+<tr><td><b>Ad valorem</b></td><td>A rate as a percentage of value. Most rates are this.</td></tr>
+<tr><td><b>Specific rate</b></td><td>A rate per unit — "$0.90 per pair". Can combine with ad valorem ("compound").</td></tr>
+<tr><td><b>Surtax</b></td><td>Additional duty by order-in-council, stacking on the base rate.</td></tr>
+<tr><td><b>SIMA</b></td><td>Special Import Measures Act — anti-dumping and countervailing duties.</td></tr>
+<tr><td><b>Duty-paid value</b></td><td>Value for duty + all duties. The base GST/HST is charged on.</td></tr>
+<tr><td><b>Input tax credit</b></td><td>The mechanism by which a business reclaims GST/HST it paid.</td></tr>
+<tr><td><b>Landed cost</b></td><td>Total cost to get goods into your warehouse: goods + freight + duty + non-recoverable tax.</td></tr>
+<tr><td><b>Advance ruling</b></td><td>A binding determination from the agency, obtained before importing.</td></tr>
+<tr><td><b>Rules of origin</b></td><td>The tests deciding whether goods "originate" somewhere for preference purposes.</td></tr>
+<tr><td><b>CBSA / CBP</b></td><td>The Canadian and US border agencies.</td></tr>
+<tr><td><b>CUSMA</b></td><td>Canada–United States–Mexico Agreement. Called USMCA in the US.</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  That is the whole domain as far as this system is concerned. Everything in the code maps to
+  something above. If a piece of code seems arbitrary, the explanation is almost always a rule on
+  this page.
+</p>
+
+<p class="footnote">
+  Real references, for when this stops being a POC:
+  <a href="https://www.cbsa-asfc.gc.ca/trade-commerce/tariff-tarif/2026/menu-eng.html">CBSA Customs Tariff 2026</a> ·
+  <a href="https://www.cbsa-asfc.gc.ca/publications/dm-md/menu-eng.html">CBSA D-Memoranda</a> ·
+  <a href="https://www.citt-tcce.gc.ca/">Canadian International Trade Tribunal</a> ·
+  <a href="https://hts.usitc.gov/">HTSUS</a>.
+  Every figure used as an example in these docs is fabricated demo data.
+</p>
+
+</main>
+</body>
+</html>

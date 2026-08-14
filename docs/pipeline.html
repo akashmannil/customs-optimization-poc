@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The pipeline · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">How it is built</div>
+<h1>The pipeline</h1>
+<p class="lede">
+  Document in, costed options out. Five modules in <code>backend/app/pipeline/</code> that parse a
+  file, pull structured fields out of it, find candidate improvements, and hand each one to the
+  rules engine to be priced.
+</p>
+
+<figure class="diagram">
+  <svg viewBox="0 0 740 130" role="img" aria-label="Pipeline stages from parse to cost report">
+    <defs>
+      <marker id="p1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--muted)"/>
+      </marker>
+    </defs>
+    <g font-size="11" text-anchor="middle">
+      <rect x="6"   y="34" width="104" height="46" rx="9" fill="var(--surface-sunken)" stroke="var(--line)"/>
+      <text x="58"  y="54" font-weight="600" fill="var(--ink)">parse</text>
+      <text x="58"  y="70" font-size="10" fill="var(--muted)">PDF · XLSX · CSV</text>
+
+      <rect x="132" y="34" width="104" height="46" rx="9" fill="var(--surface-sunken)" stroke="var(--line)"/>
+      <text x="184" y="54" font-weight="600" fill="var(--ink)">extract</text>
+      <text x="184" y="70" font-size="10" fill="var(--muted)">regex + LLM</text>
+
+      <rect x="258" y="34" width="104" height="46" rx="9" fill="var(--surface-sunken)" stroke="var(--line)"/>
+      <text x="310" y="54" font-weight="600" fill="var(--ink)">retrieve</text>
+      <text x="310" y="70" font-size="10" fill="var(--muted)">vector + graph</text>
+
+      <rect x="384" y="34" width="104" height="46" rx="9" fill="var(--surface-sunken)" stroke="var(--line)"/>
+      <text x="436" y="54" font-weight="600" fill="var(--ink)">orchestrate</text>
+      <text x="436" y="70" font-size="10" fill="var(--muted)">candidates</text>
+
+      <rect x="510" y="26" width="104" height="62" rx="9" fill="var(--green-soft)" stroke="var(--green)" stroke-width="2"/>
+      <text x="562" y="50" font-weight="600" fill="var(--green)">rules/</text>
+      <text x="562" y="66" font-size="10" fill="var(--ink-secondary)">cost · score</text>
+      <text x="562" y="80" font-size="10" fill="var(--ink-secondary)">gate · cite</text>
+
+      <rect x="636" y="34" width="98" height="46" rx="9" fill="var(--surface-sunken)" stroke="var(--line)"/>
+      <text x="685" y="54" font-weight="600" fill="var(--ink)">report</text>
+      <text x="685" y="70" font-size="10" fill="var(--muted)">+ correction</text>
+    </g>
+    <g stroke="var(--muted)" stroke-width="1.4" marker-end="url(#p1)">
+      <line x1="112" y1="57" x2="128" y2="57"/>
+      <line x1="238" y1="57" x2="254" y2="57"/>
+      <line x1="364" y1="57" x2="380" y2="57"/>
+      <line x1="490" y1="57" x2="506" y2="57"/>
+      <line x1="616" y1="57" x2="632" y2="57"/>
+    </g>
+    <text x="184" y="106" text-anchor="middle" font-size="10" fill="var(--violet)">LLM (optional)</text>
+    <text x="436" y="106" text-anchor="middle" font-size="10" fill="var(--violet)">LLM (prose only)</text>
+    <text x="562" y="106" text-anchor="middle" font-size="10" font-weight="600" fill="var(--green)">no LLM, ever</text>
+  </svg>
+</figure>
+
+<h2>parse.py — files to text</h2>
+
+<p>
+  59 lines. PDF via PyMuPDF, XLSX via openpyxl, CSV via the standard library, everything else
+  decoded as text.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/parse.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _parse_csv(data: bytes) -> str:
+    text = data.decode("utf-8", errors="replace")
+    reader = csv.reader(io.StringIO(text))
+    return "\n".join("\t".join(row) for row in reader).strip()
+</code></pre>
+</figure>
+
+<div class="callout warn">
+  <span class="tag">This one line shapes the whole extraction layer</span>
+  CSV and XLSX both become <b>tab-separated label/value lines</b>. That means a document looks like
+  <code>Declared value\t$245.00</code> — the label and the value are on the same line, separated
+  by a tab rather than a colon. Every extraction pattern has to account for that, and the
+  consequences of not doing so were expensive. See below.
+</div>
+
+<p>
+  A PDF that yields no text is almost certainly scanned. OCR is a marked integration point rather
+  than a silent failure:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/parse.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+text = "\n".join(parts).strip()
+# If a PDF yields no extractable text it is likely scanned -> OCR fallback.
+return text or "[scanned PDF — OCR fallback not implemented in POC]"
+</code></pre>
+</figure>
+
+<h2>extract.py — text to structured fields</h2>
+
+<p>
+  Hybrid by design. A deterministic regex baseline always runs; the LLM then overlays its own
+  extraction, and its non-null fields win. With the default <code>mock</code> provider the LLM
+  step is a no-op, so extraction still works fully offline.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def extract_fields(text: str, llm: LLMProvider, guidance: str = "") -> dict:
+    """Regex baseline overlaid with the LLM's structured extraction; the merge is
+    schema-validated before anything touches the database."""
+    fields = heuristic_fields(text)
+    try:
+        llm_fields = await llm.extract(text, guidance)
+    except Exception:  # never let a model error break ingestion
+        llm_fields = {}
+    for k, v in (llm_fields or {}).items():
+        if v is not None:
+            fields[k] = v
+    if fields.get("origin_iso"):
+        fields["origin_iso"] = _to_iso(str(fields["origin_iso"])) or fields["origin_iso"]
+    return validated_fields(fields)
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why a regex baseline at all?</span>
+  Two reasons. It means the system degrades to something useful rather than to nothing when the
+  model is unavailable, slow, or returns garbage — note the bare <code>except</code> around the
+  model call. And it makes the offline demo path real rather than a stub: with
+  <code>mock</code>, extraction genuinely works.
+</div>
+
+<h3>The bug that shaped this file</h3>
+
+<p>
+  The original patterns allowed a label on one line to pair with a number on the next. A CSV
+  header row <code>Field,Value</code> parses to <code>Field\tValue</code>. The bare
+  <code>value</code> label then matched, skipped across the newline, and captured the first number
+  it found — which was on the <em>description</em> line.
+</p>
+
+<div class="formula">
+Field<span class="lbl">\t</span>Value          <span class="lbl">← "value" matches here</span><br>
+Description<span class="lbl">\t</span><em>32</em>-inch 4K UHD monitor   <span class="lbl">← and captures this "32"</span><br>
+…<br>
+Declared value<span class="lbl">\t</span>$245.00     <span class="lbl">← never reached</span>
+</div>
+
+<p>
+  The declared value became <b>32</b> instead of <b>245</b>. Duty, tax, landed cost and margin were
+  then all wrong by a factor of seven — silently, and plausibly, because 32 is a perfectly
+  believable unit price.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Every label→value pattern is anchored to a single line. Documents are parsed
+# into label/value lines (CSV and XLSX become tab-separated), so a pattern that
+# can cross a newline will happily pair a label on one row with a number on the
+# next — which is how a "Field,Value" header once turned a $245.00 declared value
+# into 32. A wrong value for duty makes every figure downstream wrong, silently.
+_SEP = r"[^\S\n]*[:#\t]?[^\S\n]*"      # optional label separator, never a newline
+_GAP = r"[^\n\d]{0,12}"                # slack between label and number, same line
+
+# Ordered most specific first: "declared value" beats a bare "value".
+_VALUE_PATTERNS = [
+    re.compile(rf"declared\s+value{_GAP}\$?[^\S\n]*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(rf"value\s+for\s+duty{_GAP}\$?[^\S\n]*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(rf"unit\s*price{_GAP}\$?[^\S\n]*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(rf"(?:price|fob|value){_GAP}\$?[^\S\n]*([\d,]+(?:\.\d+)?)", re.IGNORECASE),
+]
+
+# Header rows like "Field,Value" are structure, not data — dropping them stops a
+# bare "Value" label from pairing with the next line's number.
+_RE_HEADER_ROW = re.compile(r"^\s*(?:field|attribute|key|label)\s*\t", re.IGNORECASE)
+</code></pre>
+</figure>
+
+<p>Three defences, and all three are tested:</p>
+
+<ul>
+  <li><code>[^\S\n]</code> instead of <code>\s</code> — horizontal whitespace only, so a pattern physically cannot cross a line.</li>
+  <li>Header rows are dropped before matching.</li>
+  <li>Patterns are ordered, most specific first, and the first match wins.</li>
+</ul>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_a_header_row_does_not_steal_the_declared_value():
+    """The bug this guards: a 'Field,Value' header parsed to 'Field&lt;TAB&gt;Value'
+    let the bare 'value' label pair with the *next* line's number, turning a
+    $245.00 declared value into 32 — and every figure downstream with it."""
+    text = (
+        "Field\tValue\n"
+        "Description\t32-inch 4K UHD computer monitor\n"
+        "SKU\tMON-32-4K-V2\n"
+        "Declared value\t$245.00\n"
+        "Quantity\t400\n"
+    )
+    f = heuristic_fields(text)
+    assert f["declared_value"] == 245.0
+    assert f["unit_count"] == 400
+    assert f["sku"] == "MON-32-4K-V2"
+</code></pre>
+</figure>
+
+<h3>Validation before anything touches the database</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def validated_fields(fields: dict) -> dict:
+    """Coerce the merged extraction through the ExtractedFields schema, dropping
+    any field a model returned with an unusable type/value (e.g. a declared_value
+    of "approx $58") instead of letting it 500 at the DB insert."""
+    data = dict(fields)
+    for _ in range(len(data) + 1):
+        try:
+            model = ExtractedFields.model_validate(data)
+            return model.model_dump(exclude_none=True)
+        except ValidationError as exc:
+            bad = {err["loc"][0] for err in exc.errors() if err["loc"]}
+            if not bad:
+                return {}
+            for key in bad:
+                data.pop(key, None)
+    return {}
+</code></pre>
+</figure>
+
+<p>
+  The loop drops offending fields and retries rather than rejecting the whole extraction. A model
+  that returns <code>"approx $58"</code> for one field should not cost you the other eight fields
+  it got right. The bound on the loop guarantees termination.
+</p>
+
+<h3>Extraction never guesses the destination</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/tests/test_extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def test_extraction_does_not_invent_a_destination():
+    """Which country's tariff applies decides every rate that follows, so it is
+    not something extraction may guess. When the document is silent the field
+    stays absent and the pipeline supplies the configured default."""
+    out = validated_fields({"description": "plates", "declared_value": 18.0})
+    assert "dest_iso" not in out
+</code></pre>
+</figure>
+
+<h2>retrieve.py — every lookup takes two scopes</h2>
+
+<p>
+  317 lines of date-scoped, jurisdiction-scoped reads. Nothing here computes; it fetches the rows
+  the rules engine will work on, and returns each with the rule version that produced it.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/retrieve.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def tariff_rate(
+    conn: psycopg.AsyncConnection, jur: str, code: str, treatment: str, as_of: date
+) -> dict | None:
+    """The rate row for one (item, treatment) in force on `as_of`."""
+    async with conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(
+            "SELECT r.ad_valorem, r.specific_rate, r.specific_uom, r.effective_from, "
+            "       r.effective_to, r.notes, v.label AS rule_version, v.title AS rule_title, "
+            "       v.source_ref AS rule_source "
+            "FROM tariff_rates r LEFT JOIN rule_versions v ON r.rule_version_id = v.id "
+            "WHERE r.jurisdiction_iso = %(jur)s AND r.hs_code = %(code)s "
+            "  AND r.treatment_code = %(tr)s AND " + _in_force("r") + " "
+            "ORDER BY r.effective_from DESC LIMIT 1",
+            {"jur": jur, "code": code, "tr": treatment, "as_of": as_of},
+        )
+        return await cur.fetchone()
+</code></pre>
+</figure>
+
+<p>
+  The join to <code>rule_versions</code> is what makes provenance possible: every rate carries the
+  label of the edition it came from, all the way to the tooltip in the UI.
+</p>
+
+<h3>Measures are matched by prefix</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/retrieve.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"WHERE m.jurisdiction_iso = %(jur)s AND m.origin_iso = %(origin)s "
+"  AND %(code)s LIKE m.hs_prefix || '%%' "
+"  AND " + _in_force("m") + " "
+"ORDER BY m.ad_valorem DESC",
+</code></pre>
+</figure>
+
+<div class="callout warn">
+  <span class="tag">The doubled percent sign is not a typo</span>
+  psycopg uses <code>%</code> for parameter interpolation, so a literal <code>%</code> in SQL must
+  be written <code>%%</code> whenever parameters are passed. Getting this wrong produces an
+  <code>IndexError</code> from the driver, not a SQL error, which sends you looking in the wrong
+  place.
+</div>
+
+<h3>Semantic candidates compare like for like</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/retrieve.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"SELECT h.code, h.description, r.ad_valorem, r.specific_rate, "
+"       r.effective_from, v.label AS rule_version, "
+"       1 - (h.embedding &lt;=&gt; %(emb)s) AS similarity "
+"FROM hs_codes h "
+"JOIN LATERAL ("
+"    SELECT tr.ad_valorem, tr.specific_rate, tr.effective_from, tr.rule_version_id "
+"    FROM tariff_rates tr "
+"    WHERE tr.jurisdiction_iso = h.jurisdiction_iso AND tr.hs_code = h.code "
+"      AND tr.treatment_code = %(tr)s "
+"      AND (%(as_of)s &gt;= tr.effective_from "
+"           AND (tr.effective_to IS NULL OR %(as_of)s &lt; tr.effective_to)) "
+"    ORDER BY tr.effective_from DESC LIMIT 1"
+") r ON true "
+"WHERE h.jurisdiction_iso = %(jur)s AND h.embedding IS NOT NULL "
+"  AND h.code &lt;&gt; %(exclude)s AND r.ad_valorem &lt; %(max_rate)s "
+"ORDER BY h.embedding &lt;=&gt; %(emb)s LIMIT %(k)s",
+</code></pre>
+</figure>
+
+<p>
+  Three things happening at once here:
+</p>
+
+<ul>
+  <li><code>&lt;=&gt;</code> is pgvector's cosine-distance operator; <code>1 - distance</code> gives similarity.</li>
+  <li>The <code>LATERAL</code> join picks each item's rate <em>on the same treatment column and the same date</em> — comparing an MFN rate against a CPTPP rate would manufacture savings that do not exist.</li>
+  <li><code>ORDER BY h.embedding &lt;=&gt; %(emb)s</code> is what the HNSW index accelerates.</li>
+</ul>
+
+<h2>orchestrator.py — gathering candidates</h2>
+
+<p>
+  644 lines, the largest module in the pipeline. It builds candidates from three independent
+  sources and hands them to the engine.
+</p>
+
+<h3>1. Reclassifications</h3>
+
+<p>
+  Two sources, with very different trust levels. Graph-vetted alternatives come from an
+  <code>ALT_CLASSIFICATION</code> edge and score +0.30 confidence. Vector-only matches are labelled
+  honestly and score below the auto-approve threshold:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# (b) Semantic-only candidates (hybrid retrieval; no graph edge -> low confidence).
+for s in await retrieve.semantic_hs_candidates(...):
+    if s["code"] in seen or s["similarity"] &lt; settings.semantic_min_similarity:
+        continue
+    out.append(await build(
+        s["code"], s["description"], s, s["similarity"], False,
+        "Semantically similar lower-duty item; no precedent edge in the graph — "
+        "requires broker review.", None,
+    ))
+</code></pre>
+</figure>
+
+<p>And the escaped measures are named in prose, not just in a flag:</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _measure_note(before: list[dict], after: list[dict]) -> str:
+    """Sentence naming the additional measures a code shift escapes."""
+    after_keys = {retrieve.measure_key(m) for m in after}
+    escaped = [m for m in before if retrieve.measure_key(m) not in after_keys]
+    if not escaped:
+        return ""
+    names = ", ".join(f"{m['name']} ({m['authority_ref']})" if m.get("authority_ref")
+                      else m["name"] for m in escaped)
+    return (f" The proposed item also falls outside {names}, so that additional "
+            f"duty no longer applies.")
+</code></pre>
+</figure>
+
+<h3>2. Treatment claims</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"""Preferential treatment columns the origin already qualifies for.
+
+A preference replaces the schedule rate but does not remove a measure whose
+instrument says it survives one — so the candidate keeps those measures on
+both sides, and the saving reflects only the base rate.
+"""
+...
+surviving = [m for m in cur_measures if m.get("survives_preference", True)]
+out.append(Candidate(
+    lever="tariff_treatment_claim",
+    current=RateSpec(treatment, cur_rate["ad_valorem"], cur_rate["specific_rate"],
+                     list(cur_measures)),
+    proposed=RateSpec(t["code"], rate["ad_valorem"], rate["specific_rate"],
+                      surviving),
+    ...
+))
+</code></pre>
+</figure>
+
+<p>
+  The rationale is assembled to name the proof the claim depends on, because "you qualify" without
+  "and you need this certificate on file" is an incomplete recommendation:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+rationale_basis=(
+    f"Goods of {origin} are eligible for the {t['name']} column"
+    + (f" under {t['agreement_name']}" if t.get("agreement_name") else "")
+    + (f", supported by a {t['proof_document']}." if t.get("proof_document") else ".")
+    + (" Direct shipment to the destination is a condition of the claim."
+       if jur == "CA" else "")
+),
+</code></pre>
+</figure>
+
+<h3>3. Relief programmes</h3>
+
+<p>
+  These do not change the classification or the rate — they change how much of the assessed duty
+  the importer ultimately keeps paying. Deferral is handled separately, because it is financing:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+if p["lever"] == "bonded_warehouse_deferral":
+    if deferral_days &lt;= 0:
+        continue
+    benefit = duty.deferral_benefit(
+        assessed.total_duty, settings.cost_of_capital, deferral_days
+    )
+    ...
+    rationale_basis=(
+        f"{p['name']} defers the duty rather than removing it. The value "
+        f"shown is the carrying cost of the deferred amount over "
+        f"{deferral_days} days at the configured cost of capital, not a "
+        f"reduction in duty payable."
+    ),
+
+if p["lever"] in ("duty_relief_program", "duty_drawback"):
+    relievable = assessed.schedule_duty
+    if p.get("applies_to_measures"):
+        relievable += assessed.measures_duty
+    benefit = (Decimal(str(p["recovery_fraction"])) * reexport * relievable)
+</code></pre>
+</figure>
+
+<p>
+  Whether surtax and SIMA amounts are recoverable differs by programme — Canada's Duties Relief
+  covers them, US drawback (at 99%) does not — so <code>applies_to_measures</code> is a column on
+  the programme rather than a hard-coded rule.
+</p>
+
+<h3>Ingestion says what it assumed</h3>
+
+<p>
+  Three decisions get made silently during ingestion, and each one changes every rate downstream.
+  They are collected and returned rather than hidden:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+stated_hs = fields.get("hs_code_guess") or fields.get("current_hs_code")
+current_hs = stated_hs
+if current_hs and not await retrieve.code_info(conn, dest, current_hs):
+    notes.append(
+        f"The document states tariff item '{current_hs}', which does not exist in "
+        f"the {dest} schedule (it may be another country's, or an 8-digit form). "
+        f"Classified by description instead — confirm before relying on it."
+    )
+    current_hs = None
+if not current_hs:  # infer a current classification from semantics
+    current_hs = await retrieve.classify(conn, dest, embedding)
+    if current_hs and not stated_hs:
+        notes.append(
+            f"No classification on the document. Proposed {current_hs} from the "
+            f"description alone — this is a starting point, not a determination."
+        )
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why not just do the right thing quietly?</span>
+  Each of these decisions <em>is</em> the right decision. But a wrong classification that nobody
+  was told about is exactly how a wrong classification survives to a filing. The Upload screen
+  shows these notes and deliberately does not auto-navigate past them.
+</div>
+
+<h2>whatif.py — the workbench and the batch model</h2>
+
+<h3>what_if() is stateless and model-free</h3>
+
+<div class="callout">
+  <span class="tag">Design constraint</span>
+  This function runs on every keystroke in the workbench. It performs no writes, calls no model,
+  and holds no state between calls. That is what makes per-keystroke recomputation affordable —
+  and calling the rules engine rather than approximating in the browser is what makes the
+  displayed figure identical to the filed one.
+</div>
+
+<p>
+  Tax follows duty, so an option's tax has to be recomputed rather than scaled:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/whatif.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Tax follows duty: a lower duty-paid value means a smaller GST/HST
+# float and, where provincial tax applies, a genuinely lower landed
+# cost. Deferral levers do not change the assessed duty at all.
+after_duty = rec["proposed_duty"] if c.proposed is not None else assessed.total_duty
+taxes_after = tax.assess_taxes(
+    tax_rows, assessed.value_for_duty, after_duty, product.get("province_code")
+)
+</code></pre>
+</figure>
+
+<p>
+  The <code>c.proposed is not None</code> check is the deferral case: a bonded warehouse does not
+  change the duty assessed, so it does not change the tax either. Scaling the tax by the "saving"
+  would have been wrong for exactly one lever, which is the kind of bug that survives review.
+</p>
+
+<h3>Coverage — a historical view must not quietly lose options</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+for a in await graph.alt_classifications(conn, jur, current):
+    rate = await retrieve.tariff_rate(conn, jur, a["code"], treatment, as_of)
+    if not rate:
+        # A defensible alternative exists but carries no rate on this date.
+        # That is usually a gap in loaded history rather than a real absence,
+        # so record it instead of silently dropping the option.
+        coverage["unpriced_items"].append(a["code"])
+        continue
+</code></pre>
+</figure>
+
+<p>
+  Cost something as of 2025 and fewer options appear, because the 2025 edition only loaded the
+  rows that changed. Without this the user would conclude the option did not exist then. The UI
+  says which items could not be priced and why.
+</p>
+
+<h3>batch_impact — one option per product</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/whatif.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+by_product: dict[int, dict] = {}
+for s in selections or []:
+    pid = int(s["product_id"])
+    by_product.setdefault(pid, s)   # first selection per product wins
+</code></pre>
+</figure>
+
+<p>
+  A line can only take one lever. Reclassifying <em>and</em> claiming a preference on the same
+  line would double-count a saving that can only be realised once. And currencies are never
+  summed:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/whatif.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Mixed-currency selections are reported rather than silently summed.
+"currency": currencies.pop() if len(currencies) == 1 else None,
+"mixed_currency": len(currencies) &gt; 1,
+</code></pre>
+</figure>
+
+<h3>finalize — the client's numbers are a display artifact</h3>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/whatif.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+async def finalize(product_id, overrides, customer_share, lever, to_hs, ...):
+    """Re-derive the selected option server-side and lock it in."""
+    result = await what_if(product_id, overrides, customer_share, None, as_of)
+    chosen = next((o for o in result["options"] if ...), None)
+    if not chosen:
+        return None
+
+    # A reclassification or treatment claim changes what the product *is* going
+    # forward, so those move onto the product row alongside the scenario
+    # overrides. Programme levers describe a transaction, not the good.
+    persist = dict(overrides or {})
+    if chosen["lever"] == "hs_reclassification" and chosen["to_hs"]:
+        persist["current_hs_code"] = chosen["to_hs"]
+    if chosen["lever"] == "tariff_treatment_claim" and chosen["to_treatment"]:
+        persist["treatment_code"] = chosen["to_treatment"]
+</code></pre>
+</figure>
+
+<p>
+  The client sends only <em>which</em> option was chosen. Every figure is recomputed. And note the
+  distinction in the comment: a reclassification is a durable fact about the goods and belongs on
+  the product; a drawback claim describes one transaction and does not.
+</p>
+
+<h2>Invariants for this layer</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Rule</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Extraction patterns are anchored to one line</td><td>A cross-line match silently produces a wrong value for duty.</td></tr>
+<tr><td>LLM output passes <code>validated_fields()</code> before any insert</td><td>A model's <code>"approx $58"</code> must not reach the database.</td></tr>
+<tr><td>Extraction never invents a destination</td><td>It decides every rate that follows; the pipeline supplies a configured default instead.</td></tr>
+<tr><td><code>what_if()</code> is stateless and LLM-free</td><td>Safe to call per keystroke.</td></tr>
+<tr><td><code>finalize()</code> re-derives everything server-side</td><td>Client numbers are never trusted.</td></tr>
+<tr><td>Programme levers stay silent until facts are asserted</td><td>Otherwise they manufacture savings.</td></tr>
+<tr><td>Ingestion assumptions are returned as <code>notes</code></td><td>A silent assumption is how a wrong classification reaches a filing.</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

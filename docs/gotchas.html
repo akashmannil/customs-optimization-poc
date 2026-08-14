@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gotchas · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">Working on it</div>
+<h1>Gotchas</h1>
+<p class="lede">
+  Things that cost real time to find. Each one is here because the symptom pointed somewhere other
+  than the cause. Read this before spending an afternoon on a problem someone already solved.
+</p>
+
+<h2>Windows and psycopg need a specific event loop</h2>
+
+<div class="callout danger">
+  <span class="tag">Symptom</span>
+  Every request fails with <code>PoolTimeout</code>. The database is up and
+  <code>psql</code> connects fine.
+</div>
+
+<p>
+  psycopg's async driver requires a <code>SelectorEventLoop</code>. Windows defaults to
+  <code>ProactorEventLoop</code>, which it cannot use. <code>run.py</code> exists solely to create
+  the right loop before starting the server:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/run.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+config = uvicorn.Config(
+    "app.main:app",
+    host=os.environ.get("HOST", "127.0.0.1"),
+    port=int(os.environ.get("PORT", "8000")),
+    loop="asyncio",
+    reload=False,  # the reloader would spawn a worker on the default loop
+)
+server = uvicorn.Server(config)
+if sys.platform == "win32":
+    loop = asyncio.SelectorEventLoop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(server.serve())
+else:
+    asyncio.run(server.serve())
+</code></pre>
+</figure>
+
+<div class="callout warn">
+  <span class="tag">Do not "fix" this</span>
+  <code>python -m uvicorn app.main:app</code> and <code>--reload</code> both bypass
+  <code>run.py</code> and fail. This is documented in the README, and it is worth resisting the
+  urge to restore the conventional command — it does not work here.
+</div>
+
+<h2>A second run.py silently fails to bind</h2>
+
+<div class="callout danger">
+  <span class="tag">Symptom</span>
+  You change some code, restart the backend, and the behaviour is identical. It looks exactly like
+  your change did nothing.
+</div>
+
+<p>
+  The second process logs <code>Application startup complete</code>, then fails to bind, then
+  shuts down — while the <b>original process keeps serving the old code</b>. If both are writing to
+  the same log file the error is easy to miss entirely:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend log — the line that matters is the fourth</span><span class="lang">text</span></figcaption>
+<pre><code>
+INFO:     Started server process [2036]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 8000):
+          only one usage of each socket address is normally permitted
+INFO:     Waiting for application shutdown.
+</code></pre>
+</figure>
+
+<figure class="code">
+  <figcaption><span class="grow">kill by command line before restarting</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*run.py*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+</code></pre>
+</figure>
+
+<p>
+  Matching on the command line rather than the process name matters — several unrelated
+  <code>python.exe</code> processes are usually running, and killing all of them is antisocial.
+</p>
+
+<h2>The database port is 15432</h2>
+
+<div class="callout danger">
+  <span class="tag">Symptom</span>
+  The container will not start, or binds intermittently, and only after a reboot.
+</div>
+
+<p>
+  Windows and Hyper-V reserve dynamic port ranges that frequently cover roughly 5400–6500. A
+  container that bound 5432 yesterday may fail today for no visible reason. Port 15432 sits above
+  the reserved band.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">check before debugging anything else</span><span class="lang">powershell</span></figcaption>
+<pre><code class="lang-bash">
+netsh interface ipv4 show excludedportrange protocol=tcp
+</code></pre>
+</figure>
+
+<h2>Schema edits do nothing until the volume is destroyed</h2>
+
+<div class="callout warn">
+  <span class="tag">Symptom</span>
+  You add a column to <code>db/init/02_schema.sql</code>, restart the container, and the column is
+  not there.
+</div>
+
+<p>
+  Docker's <code>/docker-entrypoint-initdb.d</code> scripts run <b>once</b>, on an empty data
+  volume. They are also baked into the image at build time. So a change needs both a rebuild and a
+  volume wipe:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">destroys all data</span><span class="lang">bash</span></figcaption>
+<pre><code class="lang-bash">
+docker compose down -v
+docker compose up -d --build
+cd backend; .\.venv\Scripts\python -m app.scripts.setup
+</code></pre>
+</figure>
+
+<h2>The pool uses dict_row</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/db.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+_pool = AsyncConnectionPool(
+    settings.database_url,
+    kwargs={"row_factory": dict_row, "autocommit": False},
+    configure=_configure,
+    check=AsyncConnectionPool.check_connection,
+    open=False,
+)
+</code></pre>
+</figure>
+
+<p>
+  Every <code>fetchone()</code> and <code>fetchall()</code> returns dictionaries. Index by column
+  name; <code>row[0]</code> raises <code>KeyError: 0</code>, which reads as a missing column rather
+  than as the wrong access pattern.
+</p>
+
+<div class="callout">
+  <span class="tag"><code>check</code> is there for a reason</span>
+  Without it, a connection the server dropped while idle — a database restart, or the setup script
+  running between requests — surfaces as a single mysterious request failure that never
+  reproduces. <code>check_connection</code> verifies a connection before handing it out.
+</div>
+
+<h2>Apache AGE: the random dollar tag is load-bearing</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/graph.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Values can originate from user uploads (product descriptions), so a *fixed*
+# tag would be an injection vector — generate a random tag and ensure the query
+# can't contain it.
+tag = f"$cy{secrets.token_hex(8)}$"
+while tag in query:  # astronomically unlikely; loop for completeness
+    tag = f"$cy{secrets.token_hex(8)}$"
+</code></pre>
+</figure>
+
+<div class="callout danger">
+  <span class="tag">Do not simplify this to <code>$cy$</code></span>
+  AGE requires cypher as a dollar-quoted SQL constant and cannot bind parameters normally, so
+  values are inlined. With a fixed tag, a product description containing that tag would terminate
+  the string early and let the rest of the description parse as SQL. Product descriptions come
+  from uploaded files.
+</div>
+
+<p>
+  The other half is <code>LOAD 'age'</code>, which is a <b>session</b> setting. It runs in the
+  pool's <code>configure</code> hook on every new connection. Miss that and cypher works on some
+  connections and not others, depending on which one the pool hands you — an intermittent failure
+  that looks like a race condition.
+</p>
+
+<h2>jsonb || json is not an operator</h2>
+
+<div class="callout danger">
+  <span class="tag">Symptom</span>
+  <code>psycopg.errors.UndefinedFunction: operator does not exist: jsonb || json</code>
+</div>
+
+<p>
+  psycopg sends a <code>Json()</code> parameter as type <code>json</code>. Concatenating onto a
+  <code>jsonb</code> column needs an explicit cast:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/rules_admin/registry.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+await cur.execute(
+    "UPDATE rule_changes SET status = 'applied', applied_at = now(), "
+    "validation = validation || %s::jsonb WHERE id = %s",
+    (Json({"applied": report}), change["id"]),
+)
+</code></pre>
+</figure>
+
+<h2>Literal % must be doubled</h2>
+
+<p>
+  psycopg uses <code>%</code> for parameter interpolation. A literal <code>%</code> in SQL must be
+  written <code>%%</code> whenever parameters are passed:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/retrieve.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+"  AND %(code)s LIKE m.hs_prefix || '%%' "
+</code></pre>
+</figure>
+
+<p>
+  Getting it wrong produces an <code>IndexError</code> from the driver rather than a SQL error,
+  which sends you looking at your parameter dict instead of your query string.
+</p>
+
+<h2>Never SELECT * from products</h2>
+
+<div class="callout warn">
+  <span class="tag">Symptom</span>
+  An API response is enormous and the browser feels slow.
+</div>
+
+<p>
+  <code>products</code> has a <code>VECTOR(384)</code> embedding column.
+  <code>SELECT *</code> ships all 384 floats per row. <code>api/products.py</code> uses an explicit
+  column list, and the internal paths pop the key:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+product.pop("embedding", None)  # don't ship the raw vector to the API
+</code></pre>
+</figure>
+
+<h2>Extraction patterns must be anchored to one line</h2>
+
+<div class="callout danger">
+  <span class="tag">The worst bug in this codebase's history</span>
+  A CSV header row <code>Field,Value</code> parses to <code>Field&lt;TAB&gt;Value</code>. A pattern
+  matching a bare <code>value</code> label then crossed the newline and captured the first number
+  on the <em>next</em> line. A $245.00 declared value became <b>32</b> — and every duty, tax,
+  landed-cost and margin figure downstream was wrong by a factor of seven, silently and plausibly.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/extract.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+_SEP = r"[^\S\n]*[:#\t]?[^\S\n]*"      # optional label separator, never a newline
+_GAP = r"[^\n\d]{0,12}"                # slack between label and number, same line
+</code></pre>
+</figure>
+
+<p>
+  Use <code>_SEP</code> and <code>_GAP</code>. Never a bare <code>\s</code> or <code>\D</code> —
+  both match newlines. Three regression tests guard this.
+</p>
+
+<h2>narrowSymbol renders CAD and USD identically</h2>
+
+<div class="callout danger">
+  <span class="tag">Symptom</span>
+  Nothing looks wrong. That is the problem.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">node</span><span class="lang">js</span></figcaption>
+<pre><code class="lang-js">
+const f = (ccy) => new Intl.NumberFormat("en-CA", {
+  style: "currency", currency: ccy, currencyDisplay: "narrowSymbol",
+  maximumFractionDigits: 0 }).format(18750);
+
+f("CAD")  // "$18,750"
+f("USD")  // "$18,750"   ← identical
+</code></pre>
+</figure>
+
+<p>
+  In an app whose dashboard explicitly refuses to add CAD and USD together, rendering both as a
+  bare <code>$</code> defeats the entire safeguard. The default <code>currencyDisplay</code> gives
+  <code>$18,750</code> and <code>US$18,750</code> — local clean, foreign marked. <b>The omission of
+  <code>narrowSymbol</code> in <code>format.ts</code> is deliberate.</b>
+</p>
+
+<h2>The costing context must not live in App.tsx</h2>
+
+<p>
+  <code>App.tsx</code> imports <code>Dashboard</code>; <code>Dashboard</code> needs
+  <code>useCosting</code>. Defining that hook in <code>App.tsx</code> creates a module cycle. It
+  <em>works</em> — ES module live bindings resolve the hook by render time — but only by accident
+  of evaluation order.
+</p>
+
+<div class="callout why">
+  <span class="tag">Why fix something that works</span>
+  It works until an import is reordered, a bundler changes its traversal, or someone moves a
+  top-level constant. Then it fails as <code>useCosting is not a function</code> at mount, with a
+  stack trace pointing at the component rather than at the cycle. The context lives in
+  <code>costing.tsx</code>; keep it there.
+</div>
+
+<h2>EMBED_DIM must match the schema</h2>
+
+<p>
+  <code>EMBED_DIM</code> in <code>.env</code> and the <code>VECTOR(384)</code> columns in
+  <code>02_schema.sql</code> are two declarations of one fact. Changing the embedding provider to a
+  model with a different native dimension means changing <b>both</b>, then rebuilding the volume.
+</p>
+
+<p>
+  The Ollama embedder truncates or pads to <code>EMBED_DIM</code> so a mismatch does not crash —
+  but truncation is lossy, and quietly degraded retrieval is worse than a loud failure:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/llm/ollama.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+def _conform(self, vec: list[float]) -> list[float]:
+    # Match EMBED_DIM (the DDL column size) by truncate/pad, then renormalize.
+    # Truncation is lossy; for full-quality vectors set EMBED_DIM to the
+    # model's native size and re-create the schema.
+</code></pre>
+</figure>
+
+<p>
+  Also: embeddings from different models are not comparable. After switching providers, re-run
+  <code>app.scripts.setup</code> to re-embed everything, or retrieval will be comparing vectors
+  from two different spaces.
+</p>
+
+<h2>Recommendations are superseded, never deleted</h2>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Supersede, never delete: corrections reference recommendation rows, and
+# decision history is the future fine-tuning set. Deleting would either
+# violate the FK or destroy the training data.
+</code></pre>
+</figure>
+
+<p>
+  Two independent reasons, either sufficient. Every list query excludes
+  <code>superseded</code> by default, so the history is invisible without being lost — ask for it
+  with <code>?status=superseded</code>.
+</p>
+
+<h2>Ingestion decisions must surface</h2>
+
+<p>
+  Three things get decided silently during ingestion: a stated tariff item that does not exist in
+  the destination schedule is rejected, a missing destination falls back to the configured default,
+  and a missing classification is inferred from the description. All three are correct. All three
+  change every rate downstream.
+</p>
+
+<div class="callout warn">
+  <span class="tag">The rule</span>
+  They are returned as <code>notes</code> on the upload response and shown in the UI, and the
+  Upload screen deliberately does <em>not</em> auto-navigate past them. A wrong classification
+  nobody was told about is exactly how a wrong classification reaches a filing.
+</div>
+
+<h2>Quick reference</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Symptom</th><th>Cause</th></tr></thead>
+<tbody>
+<tr><td><code>PoolTimeout</code> everywhere</td><td>Started with uvicorn instead of <code>run.py</code>.</td></tr>
+<tr><td>Code changes do nothing</td><td>A stale <code>run.py</code> still holds port 8000.</td></tr>
+<tr><td>Container will not start</td><td>Windows reserved port range; check <code>netsh</code>.</td></tr>
+<tr><td>Schema edit has no effect</td><td>Init scripts only run on an empty volume.</td></tr>
+<tr><td><code>KeyError: 0</code> on a row</td><td>The pool returns dicts; index by name.</td></tr>
+<tr><td>Cypher fails intermittently</td><td><code>LOAD 'age'</code> is per session.</td></tr>
+<tr><td><code>operator does not exist: jsonb || json</code></td><td>Needs <code>%s::jsonb</code>.</td></tr>
+<tr><td><code>IndexError</code> from psycopg</td><td>An undoubled literal <code>%</code> in SQL.</td></tr>
+<tr><td>Huge API response</td><td><code>SELECT *</code> shipped the 384-dim embedding.</td></tr>
+<tr><td>A figure is wrong by a strange factor</td><td>An extraction pattern crossed a line.</td></tr>
+<tr><td>CAD and USD look the same</td><td>Someone added <code>currencyDisplay: narrowSymbol</code>.</td></tr>
+<tr><td><code>useCosting is not a function</code></td><td>The context was moved back into <code>App.tsx</code>.</td></tr>
+<tr><td>Retrieval quality collapsed</td><td>Provider changed without re-running setup.</td></tr>
+</tbody>
+</table>
+</div>
+
+</main>
+</body>
+</html>

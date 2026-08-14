@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data model · Customs Optimization Engine</title>
+<link rel="stylesheet" href="assets/docs.css">
+<script>(function(){try{var t=localStorage.getItem("customs.docs.theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+<script src="assets/docs.js" defer></script>
+</head>
+<body>
+<main>
+
+<div class="eyebrow">How it is built</div>
+<h1>Data model</h1>
+<p class="lede">
+  25 tables in <code>db/init/02_schema.sql</code>. Two ideas explain almost all of them:
+  everything is scoped by jurisdiction, and everything that carries a rate is scoped by date.
+  Get those two and the schema stops looking large.
+</p>
+
+<h2>Idea 1 — jurisdiction scoping</h2>
+
+<p>
+  A tariff item is meaningless without saying whose schedule it belongs to.
+  <code>8528.52.00.00</code> exists in both the Canadian and US schedules and means slightly
+  different things in each, with different rates and different measures attached.
+</p>
+
+<p>
+  So the natural key of a tariff item is <b>(jurisdiction, code)</b>, not code:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+CREATE TABLE hs_codes (
+    jurisdiction_iso TEXT NOT NULL REFERENCES jurisdictions(iso),
+    code             TEXT NOT NULL,
+    description      TEXT NOT NULL,
+    chapter          TEXT,
+    section          TEXT,
+    uom              TEXT,               -- statistical unit of measure
+    notes            TEXT,
+    source_url       TEXT,
+    effective_from   DATE NOT NULL DEFAULT DATE '1900-01-01',
+    effective_to     DATE,
+    embedding        VECTOR(384),
+    PRIMARY KEY (jurisdiction_iso, code)
+);
+</code></pre>
+</figure>
+
+<p>
+  That composite key then propagates. A product's classification is a composite foreign key, which
+  makes it structurally impossible to file a Canadian shipment against a US tariff item:
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql — products</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+FOREIGN KEY (dest_iso, current_hs_code) REFERENCES hs_codes(jurisdiction_iso, code),
+FOREIGN KEY (dest_iso, treatment_code)  REFERENCES tariff_treatments(jurisdiction_iso, code)
+</code></pre>
+</figure>
+
+<div class="callout why">
+  <span class="tag">Why it works this way</span>
+  The alternative — a single global <code>hs_codes</code> table with a nullable country column —
+  looks simpler until you write the first join. Every query then needs a country filter that is
+  easy to forget, and forgetting it silently returns the wrong country's rate. Making it part of
+  the key means the database refuses to let you forget.
+</div>
+
+<h2>Idea 2 — date versioning</h2>
+
+<p>
+  Rates change. The question is never "what is the duty" but "what was the duty on the date the
+  goods were accounted for". So rate-bearing rows are <b>append-only, with a validity interval</b>.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+CREATE TABLE tariff_rates (
+    id               SERIAL PRIMARY KEY,
+    jurisdiction_iso TEXT NOT NULL,
+    hs_code          TEXT NOT NULL,
+    treatment_code   TEXT NOT NULL,
+    ad_valorem       NUMERIC(6,4) NOT NULL DEFAULT 0,
+    specific_rate    NUMERIC(10,4) NOT NULL DEFAULT 0,
+    specific_uom     TEXT,               -- 'kg', 'pair', 'unit'
+    effective_from   DATE NOT NULL,
+    effective_to     DATE,
+    rule_version_id  INTEGER REFERENCES rule_versions(id),
+    notes            TEXT,
+    FOREIGN KEY (jurisdiction_iso, hs_code) REFERENCES hs_codes(jurisdiction_iso, code),
+    FOREIGN KEY (jurisdiction_iso, treatment_code)
+        REFERENCES tariff_treatments(jurisdiction_iso, code),
+    CHECK (effective_to IS NULL OR effective_to > effective_from)
+);
+</code></pre>
+</figure>
+
+<p>
+  After the sample customs notice is ingested and activated, one tariff item genuinely has three
+  rows on the MFN column — and all three are still there:
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>ad_valorem</th><th>effective_from</th><th>effective_to</th><th>rule_version</th></tr></thead>
+<tbody>
+<tr><td class="num">7.50%</td><td>2025-01-01</td><td>2026-01-01</td><td><code>CBSA-2025-01-01</code></td></tr>
+<tr><td class="num">6.50%</td><td>2026-01-01</td><td>2027-01-01</td><td><code>CBSA-2026-01-01</code></td></tr>
+<tr><td class="num">4.50%</td><td>2027-01-01</td><td><em>open</em></td><td><code>CA-INGEST-…</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>
+  Cost an entry as of 2025-06-01 and you get 7.5%. As of today, 6.5%. As of 2027, 4.5%. Nothing
+  was overwritten, so nothing was lost — and because the activation recorded which row it closed,
+  it can be undone exactly.
+</p>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> Why the interval is half-open</summary>
+  <div class="body">
+    <p>
+      <code>effective_from</code> is inclusive, <code>effective_to</code> is exclusive. On
+      2026-01-01 the second row applies and the first does not.
+    </p>
+    <p>
+      If both ends were inclusive, a rate ending 2025-12-31 and one starting 2026-01-01 would
+      leave a question about 2025-12-31 23:59, and closing a row by setting its end to the new
+      row's start would produce a one-day overlap where two rates both apply. Half-open intervals
+      tile the timeline exactly: no gap, no overlap, and closing a row is simply
+      <code>effective_to = new.effective_from</code>.
+    </p>
+  </div>
+</details>
+
+<h2>The tables, by purpose</h2>
+
+<h3>Reference — what the rules are</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Table</th><th>Rows</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>countries</code></td><td class="num">18</td><td>ISO alpha-2 lookup.</td></tr>
+<tr><td><code>jurisdictions</code></td><td class="num">2</td><td>An importing country whose tariff this engine can compute. Carries authority (CBSA/CBP), tariff name, and <b>currency</b>.</td></tr>
+<tr><td><code>tariff_treatments</code></td><td class="num">15</td><td>The rate columns — MFN, GPT, UST, CPTPT… with the numeric treatment code that appears on the accounting line, and which proof document a claim needs.</td></tr>
+<tr><td><code>treatment_eligibility</code></td><td class="num">55</td><td>Which origin countries may claim which column. <b>Date-versioned</b>, because beneficiary lists change by order-in-council.</td></tr>
+<tr><td><code>hs_codes</code></td><td class="num">32</td><td>Tariff items, with a 384-dim embedding for semantic retrieval.</td></tr>
+<tr><td><code>tariff_rates</code></td><td class="num">103</td><td>One row per (item, treatment, period). <b>Date-versioned.</b></td></tr>
+<tr><td><code>trade_measures</code></td><td class="num">12</td><td>Surtax orders, SIMA AD/CVD, Section 301, safeguards. <b>Date-versioned.</b></td></tr>
+<tr><td><code>tax_rates</code></td><td class="num">14</td><td>GST/HST/PST/QST and US MPF/HMF. <b>Date-versioned.</b></td></tr>
+<tr><td><code>relief_programs</code></td><td class="num">7</td><td>Duties Relief, drawback, bonded warehouse, FTZ, first-sale — scoped to where each legally exists.</td></tr>
+<tr><td><code>customs_rulings</code></td><td class="num">8</td><td>Advance rulings, national customs rulings, tribunal decisions. Embedded.</td></tr>
+<tr><td><code>hs_alt_classifications</code></td><td class="num">9</td><td>Defensible alternative classifications, with the interpretative basis and a supporting ruling.</td></tr>
+<tr><td><code>trade_agreements</code>, <code>trade_agreement_members</code></td><td class="num">10 / 29</td><td>CUSMA, CPTPP, CETA… and who is in them.</td></tr>
+<tr><td><code>departments</code></td><td class="num">4</td><td>Internal product-group owners, for reporting.</td></tr>
+</tbody>
+</table>
+</div>
+
+<h4>trade_measures — the shape that carries the money</h4>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+CREATE TABLE trade_measures (
+    id                     SERIAL PRIMARY KEY,
+    jurisdiction_iso       TEXT NOT NULL REFERENCES jurisdictions(iso),
+    kind                   TEXT NOT NULL,
+                           -- surtax | sima_ad | sima_cvd | section_301 | safeguard
+    name                   TEXT NOT NULL,
+    authority_ref          TEXT,           -- 'SOR/2024-187', 'CBSA AD/1449'
+    origin_iso             TEXT REFERENCES countries(iso),
+    hs_prefix              TEXT NOT NULL,
+    ad_valorem             NUMERIC(6,4) NOT NULL DEFAULT 0,
+    specific_rate          NUMERIC(10,4) NOT NULL DEFAULT 0,
+    survives_preference    BOOLEAN NOT NULL DEFAULT true,
+    remission_available    BOOLEAN NOT NULL DEFAULT false,
+    remission_ref          TEXT,
+    effective_from         DATE NOT NULL,
+    effective_to           DATE,
+    rule_version_id        INTEGER REFERENCES rule_versions(id),
+    source_url             TEXT,
+    notes                  TEXT
+);
+</code></pre>
+</figure>
+
+<p>Three columns here do a lot of work:</p>
+
+<dl class="defs">
+  <dt><code>hs_prefix</code></dt>
+  <dd>
+    Coverage is by prefix, not by exact item — <code>8528.72</code> covers every item beginning
+    with it, <code>72</code> covers a whole chapter. Matched with
+    <code>%(code)s LIKE m.hs_prefix || '%%'</code>. This is precisely why reclassifying can escape
+    a measure: move outside the prefix and the order does not reach the goods.
+  </dd>
+  <dt><code>survives_preference</code></dt>
+  <dd>
+    Whether claiming a preferential treatment removes this measure. Almost always false — a
+    surtax survives — and getting it wrong over-promises the value of a preference claim by a
+    large multiple.
+  </dd>
+  <dt><code>remission_available</code></dt>
+  <dd>
+    Whether a remission framework exists for this order. Drives whether the
+    <code>surtax_remission</code> lever is even offered.
+  </dd>
+</dl>
+
+<h4>tax_rates — one table, two behaviours</h4>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+CREATE TABLE tax_rates (
+    id               SERIAL PRIMARY KEY,
+    jurisdiction_iso TEXT NOT NULL REFERENCES jurisdictions(iso),
+    region_code      TEXT NOT NULL,        -- 'FED', 'ON', 'BC', 'QC' ...
+    region_name      TEXT NOT NULL,
+    kind             TEXT NOT NULL,        -- gst | hst | pst | qst | mpf | hmf
+    rate             NUMERIC(6,4) NOT NULL,
+    basis            TEXT NOT NULL DEFAULT 'duty_paid_value',
+                     -- duty_paid_value | value_for_duty
+    recoverable      BOOLEAN NOT NULL DEFAULT false,
+    min_amount       NUMERIC(14,2),        -- fee floors (US MPF)
+    max_amount       NUMERIC(14,2),        -- fee caps  (US MPF)
+    effective_from   DATE NOT NULL,
+    effective_to     DATE,
+    rule_version_id  INTEGER REFERENCES rule_versions(id),
+    notes            TEXT
+);
+</code></pre>
+</figure>
+
+<p>
+  <code>recoverable</code> is the commercially important column. GST/HST is recoverable, so it is
+  reported as a working-capital float and kept out of landed cost. Provincial sales tax is not, so
+  it is a genuine cost. <code>basis</code> distinguishes taxes charged on the duty-paid value from
+  fees charged on the entered value alone; <code>min_amount</code> and <code>max_amount</code>
+  exist for the US merchandise processing fee, which has a per-entry floor and cap.
+</p>
+
+<h3>Rule registry — how the rules change</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Table</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr>
+  <td><code>rule_versions</code></td>
+  <td>A named, dated bundle of changes. Lifecycle: <code>draft → active → superseded</code>, or <code>rejected</code>. Carries the source it came from and a checksum of that source.</td>
+</tr>
+<tr>
+  <td><code>rule_changes</code></td>
+  <td><b>The staging table the model writes to.</b> Holds the proposed payload, the sentence it was quoted from, the validation report, a structural confidence, and a review decision.</td>
+</tr>
+<tr>
+  <td><code>rule_ingestions</code></td>
+  <td>The source document: raw text, sha256 checksum (unique — the same bulletin cannot be read twice), which provider read it.</td>
+</tr>
+<tr>
+  <td><code>model_guidance</code></td>
+  <td>House rules and worked examples injected into prompts at request time, scoped by task and jurisdiction.</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+CREATE TABLE rule_changes (
+    id              SERIAL PRIMARY KEY,
+    version_id      INTEGER NOT NULL REFERENCES rule_versions(id) ON DELETE CASCADE,
+    ingestion_id    INTEGER REFERENCES rule_ingestions(id),
+    target          TEXT NOT NULL,
+                    -- tariff_rate | trade_measure | tax_rate | treatment_eligibility
+                    -- | hs_code | alt_classification | ruling
+    operation       TEXT NOT NULL DEFAULT 'upsert',   -- upsert | close
+    payload         JSONB NOT NULL,       -- validated structured rule
+    rationale       TEXT,                 -- model prose; never a figure we use
+    source_excerpt  TEXT,                 -- the quoted span it came from
+    validation      JSONB,                -- structural checks that passed/failed
+    confidence      NUMERIC(4,3) NOT NULL DEFAULT 0,  -- structural, not model-stated
+    status          TEXT NOT NULL DEFAULT 'proposed',
+                    -- proposed | approved | rejected | applied
+    review_notes    TEXT,
+    reviewed_by     TEXT,
+    reviewed_at     TIMESTAMPTZ,
+    applied_at      TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+</code></pre>
+</figure>
+
+<div class="callout">
+  <span class="tag">Note what is not here</span>
+  There is no foreign key from <code>rule_changes</code> to a rate table, and no trigger that
+  applies a change. A row in this table is data about a suggestion. Nothing reads it when costing
+  a shipment. It becomes real only when <code>registry.activate_version()</code> writes a new row
+  into the target table.
+</div>
+
+<h3>Operational — the book of business</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>Table</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>documents</code></td><td>Uploaded files and their parsed text.</td></tr>
+<tr><td><code>products</code></td><td>A line: description, materials, value, quantity, origin, destination, province, current classification and treatment. Plus a 384-dim embedding.</td></tr>
+<tr><td><code>shipments</code>, <code>shipment_items</code></td><td>Grouping of lines, with mode and Incoterm.</td></tr>
+<tr><td><code>recommendations</code></td><td>Optimizer output. Every figure came from the rules engine. Carries <code>as_of</code>, both classifications, both treatments, a graph path and a provenance list.</td></tr>
+<tr><td><code>finalized_plans</code></td><td>A locked-in decision — the exportable artifact. 27 columns because it snapshots the whole scenario.</td></tr>
+<tr><td><code>corrections</code></td><td>Broker decisions. The labelled set for future fine-tuning.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout warn">
+  <span class="tag">Never delete a recommendation</span>
+  Re-optimizing marks the previous set <code>superseded</code> rather than deleting it, for two
+  reasons: <code>corrections</code> has a foreign key to it, and the decision history <em>is</em>
+  the training data for a future fine-tune. Deleting would either violate the constraint or
+  destroy the asset. Every list query excludes <code>superseded</code> by default, so the history
+  is invisible without being lost.
+</div>
+
+<figure class="code">
+  <figcaption><span class="grow">backend/app/pipeline/orchestrator.py</span><span class="lang">python</span></figcaption>
+<pre><code class="lang-python">
+# Supersede, never delete: corrections reference recommendation rows, and
+# decision history is the future fine-tuning set. Deleting would either
+# violate the FK or destroy the training data.
+await conn.execute(
+    "UPDATE recommendations SET status = 'superseded' "
+    "WHERE product_id = %s AND status <> 'superseded'",
+    (product_id,),
+)
+</code></pre>
+</figure>
+
+<h2>Indexes</h2>
+
+<p>
+  Two families. Vector indexes for retrieval, and composite indexes matching the shape every
+  lookup actually has — <b>(jurisdiction, key, date descending)</b>.
+</p>
+
+<figure class="code">
+  <figcaption><span class="grow">db/init/02_schema.sql</span><span class="lang">sql</span></figcaption>
+<pre><code class="lang-sql">
+-- HNSW handles incremental inserts and needs no training data — good for a POC.
+CREATE INDEX hs_codes_embedding_idx ON hs_codes
+    USING hnsw (embedding vector_cosine_ops);
+
+-- Rate lookups are always (jurisdiction, code, as-of-date).
+CREATE INDEX tariff_rates_lookup_idx ON tariff_rates
+    (jurisdiction_iso, hs_code, treatment_code, effective_from DESC);
+CREATE INDEX trade_measures_lookup_idx ON trade_measures
+    (jurisdiction_iso, origin_iso, hs_prefix, effective_from DESC);
+
+-- The same source bulletin can never be ingested twice.
+CREATE UNIQUE INDEX rule_ingestions_checksum_idx ON rule_ingestions(checksum);
+</code></pre>
+</figure>
+
+<p>
+  The <code>effective_from DESC</code> ordering matters: every date lookup ends with
+  <code>ORDER BY effective_from DESC LIMIT 1</code>, so the index can satisfy it without a sort.
+</p>
+
+<details class="deeper">
+  <summary><span class="lbl">Deeper</span> Why HNSW rather than IVFFlat</summary>
+  <div class="body">
+    <p>
+      pgvector offers two index types. IVFFlat is faster to build and smaller, but it must be
+      trained on a representative sample of the data — so an empty table cannot be indexed
+      usefully, and inserts after training degrade recall until you rebuild.
+    </p>
+    <p>
+      HNSW builds incrementally and needs no training data. For a dataset that starts empty and
+      grows as documents are uploaded, that property is worth more than the build-time saving. At
+      32 tariff items the difference is academic; the choice is about the shape of the workload,
+      not this dataset's size.
+    </p>
+  </div>
+</details>
+
+<h2>Seed data layout</h2>
+
+<p>
+  Docker's init scripts run in filename order on an empty volume, so the numbering encodes the
+  dependency order.
+</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>File</th><th class="num">Lines</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><td><code>01_extensions.sql</code></td><td class="num">3</td><td><code>CREATE EXTENSION</code> for vector and age.</td></tr>
+<tr><td><code>02_schema.sql</code></td><td class="num">485</td><td>All 25 tables and every index.</td></tr>
+<tr><td><code>03_graph.sql</code></td><td class="num">14</td><td>Creates the empty AGE graph so it exists on first boot.</td></tr>
+<tr><td><code>04_reference.sql</code></td><td class="num">217</td><td>Countries, jurisdictions, agreements, treatments, eligibility, and the baseline rule versions.</td></tr>
+<tr><td><code>05_seed_ca.sql</code></td><td class="num">280</td><td>Canadian tariff items and rates (two editions), surtax orders, SIMA findings, GST/HST/PST, relief programmes, rulings.</td></tr>
+<tr><td><code>06_seed_us.sql</code></td><td class="num">134</td><td>US items and rates, Section 301, MPF/HMF, FTZ and drawback.</td></tr>
+<tr><td><code>07_seed_ops.sql</code></td><td class="num">107</td><td>Seven products, four shipments, and the initial model guidance.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout warn">
+  <span class="tag">These files only run once</span>
+  They execute on an <em>empty</em> volume and are baked into the Docker image. Editing them and
+  restarting does nothing. You must
+  <code>docker compose down -v &amp;&amp; docker compose up -d --build</code>, which destroys the
+  data, and then re-run <code>app.scripts.setup</code>.
+</div>
+
+<h3>The seed is designed to teach</h3>
+
+<p>Each product is a different lesson:</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>SKU</th><th>Demonstrates</th></tr></thead>
+<tbody>
+<tr><td><code>MON-27-4K</code></td><td>Reclassification escaping a surtax. The surtax is worth more than the base rate.</td></tr>
+<tr><td><code>SHOE-LTHR-01</code></td><td>A treatment claim (Mexican origin → MXT under CUSMA) <em>and</em> a value-threshold reclassification.</td></tr>
+<tr><td><code>KIT-PLATE-6</code></td><td>General Interpretative Rule 3(a) — a specific provision beating a basket provision. Also the item whose rate changes across all three editions.</td></tr>
+<tr><td><code>SHOE-CANVAS-22</code></td><td>Vietnamese origin with three competing options: CPTPP, GPT, and a reclassification.</td></tr>
+<tr><td><code>STEEL-PLT-12</code></td><td>Duty-free under MFN, but carrying $200k of SIMA and surtax. <b>The tariff rate is not the problem.</b> Margin is negative until something is done.</td></tr>
+<tr><td><code>TEE-CTN-BASIC</code></td><td>LDCT eligibility from a least-developed beneficiary, entered at MFN 18% when the column is free.</td></tr>
+<tr><td><code>MON-32-US</code></td><td>The same engine on the US side: HTSUS items, Section 301, MPF/HMF, USD.</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="callout danger">
+  <span class="tag">Fabricated</span>
+  Every rate, treatment, order number, case number and ruling in these files is invented. They are
+  internally consistent so the arithmetic works end to end, and the structure mirrors the real
+  systems, but no figure here should be used for anything.
+</div>
+
+</main>
+</body>
+</html>

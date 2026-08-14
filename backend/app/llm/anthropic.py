@@ -17,10 +17,12 @@ from anthropic import AsyncAnthropic
 
 from ..config import settings
 from .prompts import (
-    EXPLAIN_SYSTEM,
-    EXTRACTION_SYSTEM,
     build_explain_prompt,
     build_extraction_prompt,
+    build_rule_ingest_prompt,
+    explain_system,
+    extraction_system,
+    rule_ingest_system,
 )
 
 _JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
@@ -60,10 +62,26 @@ class AnthropicLLM:
         )
         return "".join(b.text for b in resp.content if b.type == "text")
 
-    async def extract(self, text: str) -> dict:
-        out = await self._text(EXTRACTION_SYSTEM, build_extraction_prompt(text), 2048)
+    async def extract(self, text: str, guidance: str = "") -> dict:
+        out = await self._text(
+            extraction_system(guidance), build_extraction_prompt(text), 2048
+        )
         data = _loads_first_object(out)
         return {k: v for k, v in data.items() if v is not None} if isinstance(data, dict) else {}
 
-    async def explain(self, payload: dict) -> str:
-        return (await self._text(EXPLAIN_SYSTEM, build_explain_prompt(payload), 512)).strip()
+    async def explain(self, payload: dict, guidance: str = "") -> str:
+        return (await self._text(
+            explain_system(guidance), build_explain_prompt(payload), 512
+        )).strip()
+
+    async def propose_rules(
+        self, text: str, context: dict | None = None, guidance: str = ""
+    ) -> list[dict]:
+        out = await self._text(
+            rule_ingest_system(guidance), build_rule_ingest_prompt(text, context), 8192
+        )
+        data = _loads_first_object(out)
+        proposals = data.get("proposals") if isinstance(data, dict) else None
+        if not isinstance(proposals, list):
+            return []
+        return [p for p in proposals if isinstance(p, dict) and p.get("target")]

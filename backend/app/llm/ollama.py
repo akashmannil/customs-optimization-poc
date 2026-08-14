@@ -13,10 +13,12 @@ import httpx
 
 from ..config import settings
 from .prompts import (
-    EXPLAIN_SYSTEM,
-    EXTRACTION_SYSTEM,
     build_explain_prompt,
     build_extraction_prompt,
+    build_rule_ingest_prompt,
+    explain_system,
+    extraction_system,
+    rule_ingest_system,
 )
 
 
@@ -37,9 +39,9 @@ class OllamaLLM:
             r.raise_for_status()
             return r.json().get("response", "")
 
-    async def extract(self, text: str) -> dict:
+    async def extract(self, text: str, guidance: str = "") -> dict:
         out = await self._generate(
-            build_extraction_prompt(text), system=EXTRACTION_SYSTEM, fmt="json"
+            build_extraction_prompt(text), system=extraction_system(guidance), fmt="json"
         )
         try:
             data = json.loads(out)
@@ -47,8 +49,32 @@ class OllamaLLM:
             return {}
         return {k: v for k, v in data.items() if v is not None} if isinstance(data, dict) else {}
 
-    async def explain(self, payload: dict) -> str:
-        return (await self._generate(build_explain_prompt(payload), system=EXPLAIN_SYSTEM)).strip()
+    async def explain(self, payload: dict, guidance: str = "") -> str:
+        return (await self._generate(
+            build_explain_prompt(payload), system=explain_system(guidance)
+        )).strip()
+
+    async def propose_rules(
+        self, text: str, context: dict | None = None, guidance: str = ""
+    ) -> list[dict]:
+        """Read a customs instrument into proposed rule changes.
+
+        A malformed response yields no proposals rather than an exception: a model
+        that cannot produce clean JSON should stall the rule pipeline, not the
+        request.
+        """
+        out = await self._generate(
+            build_rule_ingest_prompt(text, context),
+            system=rule_ingest_system(guidance), fmt="json",
+        )
+        try:
+            data = json.loads(out)
+        except (ValueError, TypeError):
+            return []
+        proposals = data.get("proposals") if isinstance(data, dict) else data
+        if not isinstance(proposals, list):
+            return []
+        return [p for p in proposals if isinstance(p, dict) and p.get("target")]
 
 
 class OllamaEmbedder:
